@@ -115,6 +115,7 @@ def _print_summary(
     input_label: str,
     json_path: Path,
     md_path: Path,
+    html_path: Path,
     auth_config: AuthConfig,
 ) -> None:
     scan: Scan = result.scan
@@ -162,6 +163,7 @@ def _print_summary(
             typer.echo(f"  ... and {len(result.warnings) - 10} more (see report.md)")
     typer.echo("")
     typer.echo("Reports:")
+    typer.echo(f"  {html_path}  (interactive graph - open in a browser)")
     typer.echo(f"  {md_path}")
     typer.echo(f"  {json_path}")
     typer.echo(f"Raw artifacts: {Path(md_path).parent / 'raw'}")
@@ -358,7 +360,7 @@ def scan(
         ),
     ] = False,
 ) -> None:
-    """Parse SCAN_XML, run the available checks, write report.md and findings.json."""
+    """Parse SCAN_XML, run the available checks, write report.html, report.md and findings.json."""
     if timeout <= 0:
         typer.echo("Error: --timeout must be greater than 0.", err=True)
         raise typer.Exit(code=2)
@@ -539,14 +541,16 @@ def scan(
             plugins=plugin_list,
             auth=auth_config,
         )
-        json_path, md_path = write_reports(
+        json_path, md_path, html_path = write_reports(
             result, output_dir, generated_at=datetime.now(timezone.utc)
         )
     except OSError as exc:
         typer.echo(f"Error: cannot write results to {output_dir}: {exc}", err=True)
         raise typer.Exit(code=1)
 
-    _print_summary(result, input_label, json_path, md_path, auth_config)
+    _print_summary(
+        result, input_label, json_path, md_path, html_path, auth_config
+    )
 
 
 def main() -> None:

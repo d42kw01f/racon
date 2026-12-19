@@ -13,7 +13,7 @@ from racon.models import (
     Severity,
 )
 from racon.nmap import parse_nmap_xml
-from racon.report import build_payload, render_markdown, write_reports
+from racon.report import build_payload, render_html, render_markdown, write_reports
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FIXED_TIME = datetime(2026, 12, 18, 10, 30, 0, tzinfo=timezone.utc)
@@ -119,11 +119,14 @@ def test_payload_contains_inventory_findings_summary_and_warnings():
     json.dumps(payload)
 
 
-def test_write_reports_writes_json_and_markdown(workdir: Path):
-    json_path, md_path = write_reports(sample_result(), workdir, FIXED_TIME)
+def test_write_reports_writes_json_markdown_and_html(workdir: Path):
+    json_path, md_path, html_path = write_reports(
+        sample_result(), workdir, FIXED_TIME
+    )
     assert json_path == workdir / "findings.json"
     assert md_path == workdir / "report.md"
-    assert json_path.exists() and md_path.exists()
+    assert html_path == workdir / "report.html"
+    assert json_path.exists() and md_path.exists() and html_path.exists()
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
     assert data["generated_at"] == "2026-12-18T10:30:00Z"
@@ -148,6 +151,49 @@ def test_write_reports_writes_json_and_markdown(workdir: Path):
     assert "**Target:** `10.10.10.5:21`" in markdown
     assert "TimeoutError: timed out" in markdown
     assert "No hosts were found" not in markdown
+
+    html = html_path.read_text(encoding="utf-8")
+    assert html.startswith("<!DOCTYPE html>")
+    assert "%%PAYLOAD%%" not in html
+    assert '<script id="racon-data" type="application/json">' in html
+    assert "Anonymous FTP login allowed" in html
+    assert "10.10.10.5" in html
+    assert 'id="inspector"' in html
+    assert 'id="graph"' in html
+
+
+def test_html_report_embeds_parseable_payload():
+    import re
+
+    payload = build_payload(sample_result(), FIXED_TIME)
+    html = render_html(payload)
+    match = re.search(
+        r'<script id="racon-data" type="application/json">(.*?)</script>',
+        html,
+        re.S,
+    )
+    assert match is not None
+    assert json.loads(match.group(1)) == payload
+    assert not re.search(r'(?:src|href)=["\']https?://', html)
+
+
+def test_html_report_escapes_payload_script_breakout():
+    result = sample_result()
+    result.findings[0].title = '</script><script>alert("x")</script>'
+    html = render_html(build_payload(result, FIXED_TIME))
+    assert "</script><script>alert" not in html
+    assert "\\u003c/script\\u003e\\u003cscript\\u003e" in html
+
+
+def test_html_report_handles_empty_scan():
+    payload = build_payload(
+        RunResult(scan=parse_nmap_xml(FIXTURES / "empty_scan.xml")),
+        FIXED_TIME,
+    )
+    html = render_html(payload)
+    assert '<script id="racon-data" type="application/json">' in html
+    assert '"hosts":[]' in html.replace(" ", "")
+    assert 'id="graph-empty"' in html
 
 
 def test_markdown_handles_empty_scan():

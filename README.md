@@ -2,7 +2,7 @@
 
 **Local, evidence-backed service enumeration from Nmap XML — for authorized CTF and OSCP-style labs.**
 
-Racon reads an Nmap XML scan, automatically enumerates the open services it finds, and produces a Markdown report, machine-readable findings and raw evidence. It runs locally, is deterministic, and never uses AI/LLM features or remote intelligence services.
+Racon reads an Nmap XML scan, automatically enumerates the open services it finds, and produces an interactive graph report, a Markdown report, machine-readable findings and raw evidence. It runs locally, is deterministic, and never uses AI/LLM features or remote intelligence services.
 
 > **Authorized use only.** Run Racon only against systems you own or have explicit permission to test (CTF labs, exam machines, your own lab).
 
@@ -75,10 +75,24 @@ sudo nmap -sV -sC -p- -oX scan.xml <TARGET>
 racon scan.xml --deep
 
 # 3. Read the report
-less results/scan/report.md
+xdg-open results/scan/report.html
 ```
 
 A default Nmap scan only covers the top ports. Use `-p-` (and UDP scanning where relevant, e.g. DNS/53, SNMP/161) if you want Racon to see those services. Racon does not rescan the target.
+
+## Interactive graph report
+
+Every run writes a self-contained **`report.html`** alongside the Markdown and JSON reports. Open it directly in any modern browser — no server, CDN or internet connection is needed:
+
+```bash
+xdg-open results/<scan-name>/report.html
+```
+
+- **Graph:** host nodes connect to port/service nodes, and (toggleable) finding nodes connect to their port. The host badge shows the port count; severity rings/badges and finding colours make notable ports stand out. Drag to pan, scroll to zoom, use **Fit** to reset.
+- **Click a host, port or finding:** the right-hand inspector shows the full story. A port shows product/version, CPEs, severity summary, every finding (severity, confidence, category, CVE chips, evidence, artifact links, next steps), raw NSE script output in collapsible blocks, and warnings. Hosts show addresses, hostnames, OS matches, services, host-level findings/scripts and warnings.
+- **Search** (press `/`) across hosts, ports, services, CVEs and evidence text; matching nodes stay bright while others dim. The Scope tree on the left lists every host and port and jumps straight to it.
+- **Severity chips** and the **Show findings on graph** switch filter finding nodes. They affect the graph only — the inspector always lists every finding for the selected host/port.
+- The complete `findings.json` payload is embedded in the page, so `report.html` works on its own (the `report.md` and `findings.json` links open the neighbouring files). Artifact links are relative to the report directory. The page makes no network requests.
 
 ## Usage
 
@@ -251,6 +265,7 @@ Default output directory is `results/<scan-name>/` (or `results/ftp-<target>/` f
 
 ```text
 results/<scan-name>/
+├── report.html           # interactive graph + findings explorer (open in a browser)
 ├── report.md             # human-readable inventory, findings and warnings
 ├── findings.json         # machine-readable payload (same data)
 ├── nmap-ftp.xml          # raw Nmap XML (live FTP probe only)
@@ -275,7 +290,7 @@ Each finding includes:
 - `confidence`: `confirmed`, `likely` or `version_match`
 - one or more evidence entries: source check, excerpt, and path to the raw artifact (relative to the output directory)
 
-`findings.json` contains scan metadata, host/service inventory, findings and warnings. `report.md` is rendered from the same payload.
+`findings.json` contains scan metadata, host/service inventory, findings and warnings. `report.md` and `report.html` are rendered from the same payload.
 
 Exit codes: `0` for a completed scan (warnings do not change this), `1` for an unreadable/invalid scan, a failed Nmap probe or output error, `2` for invalid options.
 
@@ -330,7 +345,7 @@ racon/
 │   ├── smtp.py       SMTP checks
 │   ├── snmp.py       SNMP checks
 │   └── rpc.py        RPC / rpcbind / NFS checks
-└── report/           JSON payload + Markdown renderer
+└── report/           JSON payload + Markdown/HTML renderers
 tests/                fixtures, tests and loopback test servers
 examples/local_demo.py
 ```

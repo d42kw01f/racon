@@ -110,6 +110,7 @@ def test_loopback_scan_writes_outputs(workdir: Path):
     assert "1 open service(s)" in result.output
     assert "Auth tier: anon" in result.output
     assert (out / "report.md").exists()
+    assert (out / "report.html").exists()
     assert (out / "findings.json").exists()
     assert (out / "raw" / "127.0.0.1" / f"tcp{port}" / "banner.txt").exists()
     data = json.loads((out / "findings.json").read_text(encoding="utf-8"))
@@ -175,6 +176,7 @@ def test_empty_scan_succeeds(workdir: Path):
     assert result.exit_code == 0, result.output
     assert "0 host(s)" in result.output
     assert (out / "report.md").exists()
+    assert (out / "report.html").exists()
 
 
 def test_invalid_auth_tier_is_rejected(workdir: Path):
