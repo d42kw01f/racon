@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "racon"
 version = "0.9.0"
-description = "Local, evidence-backed reconnaissance companion for CTF/OSCP labs (foundation)."
+description = "Local, evidence-backed service enumeration companion for CTF/OSCP labs."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
