@@ -6,6 +6,20 @@ Racon reads an Nmap XML scan, automatically enumerates the open services it find
 
 > **Authorized use only.** Run Racon only against systems you own or have explicit permission to test (CTF labs, exam machines, your own lab).
 
+> **No AI. No LLM. No telemetry.** Racon's checks are deterministic and local: Python/socket checks, Nmap NSE scripts and the optional CLI tools you install yourself. It needs no API keys, uses no machine-learning models, sends no data to AI or remote-intelligence services, and the generated report makes no network requests.
+
+## Screenshots
+
+*Screenshots use the synthetic showcase sample report — they are not from a real target.*
+
+![Racon interactive report in dark theme: host, port and finding graph with overview and scope tree](docs/report-dark-overview.png)
+
+**Dark theme —** hosts connect to services and findings; the scope tree lists every host and port, and the right-hand inspector becomes a full findings explorer. Use the header button to switch to light mode.
+
+![Racon interactive report in light theme with the SMB port inspector open showing CVE and user findings](docs/report-light-smb.png)
+
+**Light theme —** clicking a port (here `445/tcp smb`) shows product/version, CVE chips, findings, user enumeration results, evidence, artifacts and raw NSE output.
+
 ## Supported services
 
 | Service | Default checks | `--deep` adds |
@@ -349,4 +363,5 @@ racon/
 └── report/           JSON payload + Markdown/HTML renderers
 tests/                fixtures, tests and loopback test servers
 examples/local_demo.py
+docs/                 README screenshots (synthetic sample data)
 ```
