@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap" args="nmap -sV -sC -p- -oX sample_scan.xml 10.10.10.5 10.10.10.6 10.10.10.7" start="1766000000" startstr="Thu Dec 18 09:00:00 2026" version="7.95" xmloutputversion="1.05">
+<scaninfo type="syn" protocol="tcp" numservices="65535" services="1-65535"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<host starttime="1766000001" endtime="1766000010">
+<status state="up" reason="syn-ack" reason_ttl="64"/>
+<address addr="10.10.10.5" addrtype="ipv4"/>
+<address addr="02:42:0A:0A:0A:05" addrtype="mac" vendor="VMware"/>
+<hostnames>
+<hostname name="ftp-lab.local" type="PTR"/>
+</hostnames>
+<ports>
+<port protocol="tcp" portid="21"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="ftp" product="vsftpd" version="2.3.4" extrainfo="worked without issues" method="probed" conf="10"><cpe>cpe:/a:vsftpd:vsftpd:2.3.4</cpe></service><script id="ftp-anon" output="Anonymous FTP login allowed (FTP code 230)&#10;|_ drwxr-xr-x 2 0 0 4096 Dec 18 09:00 pub"/></port>
+<port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="ssh" product="OpenSSH" version="7.2p2 Ubuntu 4ubuntu2.8" extrainfo="Ubuntu Linux; protocol 2.0" method="probed" conf="10"><cpe>cpe:/a:openbsd:openssh:7.2p2</cpe></service><script id="ssh-hostkey" output="2048 SHA256:abc... (RSA)"/></port>
+<port protocol="tcp" portid="23"><state state="closed" reason="reset" reason_ttl="64"/><service name="telnet" method="table" conf="3"/></port>
+<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" product="Apache httpd" version="2.4.18" extrainfo="(Ubuntu)" method="probed" conf="10"><cpe>cpe:/a:apache:http_server:2.4.18</cpe></service></port>
+<port protocol="tcp" portid="445"><state state="filtered" reason="no-response" reason_ttl="0"/><service name="microsoft-ds" method="table" conf="3"/></port>
+<port protocol="tcp" portid="8083"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="unknown" method="table" conf="3"/></port>
+</ports>
+<os>
+<osmatch name="Linux 4.15 - 5.8" accuracy="100" line="12345"/>
+</os>
+</host>
+<host starttime="1766000010" endtime="1766000020">
+<status state="up" reason="syn-ack" reason_ttl="64"/>
+<address addr="10.10.10.6" addrtype="ipv4"/>
+<hostnames>
+<hostname name="web-lab.local" type="PTR"/>
+<hostname name="web-lab" type="user"/>
+</hostnames>
+<ports>
+<port protocol="tcp" portid="8000"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" product="Werkzeug httpd" version="2.0.3" method="probed" conf="10"/></port>
+<port protocol="tcp" portid="8443"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="https" product="nginx" version="1.18.0" tunnel="ssl" method="probed" conf="10"><cpe>cpe:/a:igor_sysoev:nginx:1.18.0</cpe></service></port>
+<port protocol="tcp" portid="139"><state state="closed" reason="reset" reason_ttl="64"/><service name="netbios-ssn" method="table" conf="3"/></port>
+<port protocol="udp" portid="53"><state state="open" reason="udp-response" reason_ttl="64"/><service name="domain" product="ISC BIND" version="9.11.3" method="probed" conf="10"/><script id="dns-zone-transfer" output="DNS zone transfer not allowed"/></port>
+</ports>
+<os>
+<osmatch name="Linux 5.4 - 5.15" accuracy="98" line="23456"/>
+</os>
+<hostscript>
+<script id="smb2-time" output="date: 2026-12-18T09:00:00&#10;start_date: 2026-12-18T09:00:00"/>
+</hostscript>
+</host>
+<host starttime="1766000020" endtime="1766000021">
+<status state="down" reason="no-response" reason_ttl="0"/>
+<address addr="10.10.10.7" addrtype="ipv4"/>
+</host>
+<runstats>
+<finished time="1766000030" timestr="Thu Dec 18 09:00:30 2026" elapsed="30.00" summary="Nmap done at Thu Dec 18 09:00:30 2026; 3 IP addresses (2 hosts up) scanned in 30.00 seconds" exit="success"/>
+<hosts up="2" down="1" total="3"/>
+</runstats>
+</nmaprun>
+

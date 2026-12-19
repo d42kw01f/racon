@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" args="nmap -sn 192.0.2.0/30" start="1766000100" startstr="Thu Dec 18 09:01:40 2026" version="7.95" xmloutputversion="1.05">
+<runstats>
+<finished time="1766000101" timestr="Thu Dec 18 09:01:41 2026" elapsed="1.00" summary="Nmap done: 0 IP addresses" exit="success"/>
+<hosts up="0" down="0" total="0"/>
+</runstats>
+</nmaprun>
+

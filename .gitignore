@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.uv-cache/
+.pytest_cache/
+results/
+.test-work/
+dist/
+build/
+.zip/
+review/
+racon-*-kali.zip
+.pytest-output.txt

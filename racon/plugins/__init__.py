@@ -1,0 +1,47 @@
+"""Service plugins and plugin helpers."""
+
+from collections.abc import Sequence
+
+from .base import CheckContext, ServicePlugin, select_plugins
+
+
+def default_plugins(
+    *,
+    ftp_dir_wordlist: Sequence[str] | None = None,
+    ftp_dir_enum: bool = True,
+    smb_deep: bool = False,
+    smb_username: str | None = None,
+    smb_password: str | None = None,
+    smb_domain: str | None = None,
+    dns_domain: str | None = None,
+    dns_deep: bool = False,
+    ssh_deep: bool = False,
+    ssh_user: str | None = None,
+) -> list[ServicePlugin]:
+    """Return the service plugins shipped with this version.
+
+    ``ftp_dir_wordlist=None`` uses the plugin's built-in common-directory
+    list. ``ftp_dir_enum=False`` disables post-login directory enumeration.
+    """
+    from .ftp import FtpPlugin
+    from .smb import SmbPlugin
+    from .dns import DnsPlugin
+    from .ssh import SshPlugin
+
+    return [
+        FtpPlugin(
+            dir_wordlist=ftp_dir_wordlist,
+            enumerate_dirs=ftp_dir_enum,
+        ),
+        SmbPlugin(
+            deep=smb_deep,
+            username=smb_username,
+            password=smb_password,
+            domain=smb_domain,
+        ),
+        DnsPlugin(domain=dns_domain, deep=dns_deep),
+        SshPlugin(deep=ssh_deep, user=ssh_user),
+    ]
+
+
+__all__ = ["CheckContext", "ServicePlugin", "default_plugins", "select_plugins"]
