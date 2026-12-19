@@ -23,6 +23,7 @@ def default_plugins(
     snmp_deep: bool = False,
     snmp_community: str | None = None,
     snmp_communities: str | None = None,
+    rpc_deep: bool = False,
 ) -> list[ServicePlugin]:
     """Return the service plugins shipped with this version.
 
@@ -35,6 +36,7 @@ def default_plugins(
     from .ssh import SshPlugin
     from .smtp import SmtpPlugin
     from .snmp import SnmpPlugin
+    from .rpc import RpcPlugin
 
     return [
         FtpPlugin(
@@ -55,6 +57,7 @@ def default_plugins(
             community=snmp_community,
             communities=snmp_communities,
         ),
+        RpcPlugin(deep=rpc_deep),
     ]
 
 

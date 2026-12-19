@@ -201,7 +201,7 @@ def scan(
             "--deep",
             help=(
                 "Deep non-destructive enumeration: FTP curated credentials plus "
-                "SMB, SSH, SMTP and SNMP tool runs including Nmap NSE scripts."
+                "SMB, SSH, SMTP, SNMP and NFS/RPC tool runs including Nmap NSE scripts."
             ),
         ),
     ] = False,
@@ -492,6 +492,7 @@ def scan(
         snmp_communities=(
             str(snmp_communities) if snmp_communities is not None else None
         ),
+        rpc_deep=deep,
         smb_username=smb_user,
         smb_password=smb_password,
         smb_domain=smb_domain,

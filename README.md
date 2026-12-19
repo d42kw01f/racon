@@ -16,6 +16,7 @@ Racon reads an Nmap XML scan, automatically enumerates the open services it find
 | **SSH** (22) | Banner/version parsing; NSE reuse: algorithms, host keys, authentication methods, SSHv1 | Runs SSH NSE scripts; `ssh-audit`; `ssh-keyscan` host keys with SHA256 fingerprints |
 | **SMTP** (25, 465, 587) | Native banner + `EHLO` capability/AUTH parsing (implicit TLS on 465); NSE reuse: commands, enumerated users, NTLM info, open relay, `smtp-vuln-*` VULNERABLE results | Runs `smtp-commands`, `smtp-enum-users`, `smtp-ntlm-info`, `smtp-open-relay` via Nmap; MX/SPF/DMARC lookups for `--smtp-domain` |
 | **SNMP** (161/UDP) | NSE reuse: `snmp-brute` communities, `snmp-info`, `snmp-sysdescr`, interfaces, netstat, processes, Windows system/users/shares/services/software | Runs `snmp-brute` for community discovery, then enumerates with Nmap SNMP scripts using the first valid community (or `--snmp-community`) |
+| **NFS / rpcbind** (111, 2049) | NSE reuse: `rpcinfo`, `nfs-showmount` exports, `nfs-ls` file listings, `nfs-statfs` | Runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap; flags world-accessible and writable exports |
 
 **HTTP/HTTPS is intentionally not covered** — use manual tools for web. Other services and AD-specific enumeration (LDAP, Kerberos, AD CS) are not implemented yet. Racon only works on ports present in the input XML; it does not discover hosts or scan ports itself (except the optional single-target FTP probe described below).
 
@@ -34,6 +35,7 @@ Optional tools for `--deep` (missing tools are reported as warnings and skipped)
 | SSH | `nmap`, `ssh-audit`, `ssh-keyscan` (from `openssh-client`) |
 | SMTP | `nmap` (SMTP NSE scripts) |
 | SNMP | `nmap` (SNMP NSE scripts; `snmp-brute` may need root / raw-packet privileges) |
+| NFS / rpcbind | `nmap` (RPC/NFS NSE scripts) |
 
 On Kali these are available from apt. Install the ones you need, for example:
 
@@ -135,6 +137,7 @@ Run `racon --help` for the complete option list.
 - **SSH:** runs `ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1` via Nmap; `ssh-audit` for weak/legacy algorithms; `ssh-keyscan` for host keys (SHA256 fingerprints computed locally).
 - **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `--smtp-domain`, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `--smtp-users`, passes `userdb=…` to `smtp-enum-users`.
 - **SNMP:** runs `snmp-brute` over UDP (Nmap's bundled community list by default, or `--snmp-communities FILE`) to find valid community strings. If one is found — or if `--snmp-community` is supplied — runs `snmp-info,snmp-sysdescr,snmp-interfaces,snmp-netstat,snmp-processes,snmp-win32-system,snmp-win32-users,snmp-win32-shares,snmp-win32-services,snmp-win32-software` with `creds.snmp=<community>,snmp.version=v2c`.
+- **NFS / rpcbind:** once per host (primary RPC service preferred), runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap against ports 111, 2049 and any other matched RPC ports.
 - **DNS:** checks are already active in the default run; `--deep` only adds a warning when no domain is known for record/AXFR checks.
 
 Deep tools run anonymously unless credentials are supplied. For SMB:
@@ -196,6 +199,25 @@ With `--deep`, Racon runs two Nmap stages over UDP:
 `--snmp-community` skips stage 1. `--snmp-community` and `--snmp-communities` are mutually exclusive. A valid community discovered through `snmp-brute` becomes the **high / confirmed** `snmp-community` finding. UDP scanning and `snmp-brute` generally require root/raw-socket privileges on Kali. Racon never calls `snmpset`, never checks write access, and does not query trap port 162/UDP.
 
 **Not implemented:** SNMPv3 username/auth/priv credential guessing or offline cracking, Metasploit `snmp_login`/`snmp_enum*`, `onesixtyone`/`snmp-check`/`snmpwalk` wrappers, SNMP write tests or device configuration changes.
+
+### NFS / rpcbind (RPC) notes
+
+The RPC plugin matches `rpcbind`, `sunrpc`, `portmapper`, `nfs`, `nfs_acl`, `mountd`, `rquotad`, `nlockmgr` and `status` services, plus ports 111 and 2049. One primary service per host is processed (TCP 111 preferred, then UDP 111, then 2049/TCP) to avoid duplicates.
+
+Without `--deep`, it parses NSE output already in the scan XML:
+
+- `rpcinfo` → info `rpcinfo` “RPC programs registered with rpcbind”
+- `nfs-showmount` → info `nfs-exports` “NFS exports available (N)”; exports with client `*` or `0.0.0.0/0` → **medium / confirmed** `nfs-world-export`
+- `nfs-ls` → info `nfs-ls` “NFS file listings”; volumes whose access flags include `Modify`, `Extend` or `Delete` → **high / confirmed** `nfs-writable-exports`
+- `nfs-statfs` → info `nfs-statfs` “NFS filesystem statistics”
+
+With `--deep`, Racon runs once per host:
+
+```text
+nmap -Pn -p 111,2049[,other matched RPC ports] --script rpcinfo,nfs-showmount,nfs-ls,nfs-statfs -oX - HOST
+```
+
+Raw XML is saved as `rpc-nse.xml`; per-script output is `rpcinfo-nse.txt`, `nfs-showmount-nse.txt`, `nfs-ls-nse.txt` and `nfs-statfs-nse.txt`. `nfs-ls` lists exported file metadata; Racon does not mount the share or download file contents. Export options such as `ro`/`rw` and `no_root_squash` are not shown by `nfs-showmount`, so writable is inferred only from `nfs-ls` access flags. The `showmount` and `rpcinfo` binaries are not wrapped separately; the Nmap NSE equivalents are used. MSRPC (Windows RPC on 135/593) is not part of this plugin.
 
 ### Interactive SMB client (`racon-smb`)
 
@@ -271,8 +293,8 @@ This starts fake services on loopback (including a pyftpdlib anonymous FTP serve
 
 Racon is a **non-destructive enumeration** tool, not an exploitation framework.
 
-- **Not implemented yet:** HTTP/HTTPS, databases, NFS/RPC, RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
-- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only.
+- **Not implemented yet:** HTTP/HTTPS, databases, MSRPC (Windows RPC on 135/593), RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
+- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only. NFS is not mounted and no file contents are downloaded; export options/no-root-squash are not verified.
 - **Never automated:** exploitation, post-exploitation, write tests, file content downloads, password brute force beyond the bounded FTP tiers/opt-in wordlist.
 - The generic banner grab runs on open TCP ports only. UDP services are inventory-only except DNS.
 - Deep-tool output formats can vary by version; tests use mocked tool subprocesses and loopback fixture servers. Real Kali/tool smoke testing is recommended before relying on a new environment.
@@ -306,7 +328,8 @@ racon/
 │   ├── dns.py        DNS checks
 │   ├── ssh.py        SSH checks
 │   ├── smtp.py       SMTP checks
-│   └── snmp.py       SNMP checks
+│   ├── snmp.py       SNMP checks
+│   └── rpc.py        RPC / rpcbind / NFS checks
 └── report/           JSON payload + Markdown renderer
 tests/                fixtures, tests and loopback test servers
 examples/local_demo.py
