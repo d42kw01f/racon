@@ -66,6 +66,12 @@ button { color: inherit; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 .mono { font-family: var(--mono); }
+html[data-theme="light"] { filter: invert(0.92) hue-rotate(180deg); background: #ffffff; }
+html[data-theme="light"] body { background-color: #ffffff; }
+.theme-icon { display: inline-block; font-size: 12px; line-height: 1; }
+.theme-moon { display: none; }
+html[data-theme="light"] .theme-sun { display: none; }
+html[data-theme="light"] .theme-moon { display: inline-block; }
 ::selection { background: rgba(56, 189, 248, 0.3); }
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -110,6 +116,8 @@ a:hover { text-decoration: underline; }
 .top-links { display: flex; gap: 7px; flex-shrink: 0; }
 .top-link { padding: 6px 9px; border: 1px solid var(--line-soft); border-radius: 8px; color: var(--muted); font-size: 10.5px; white-space: nowrap; }
 .top-link:hover { color: var(--accent); border-color: rgba(56, 189, 248, 0.35); text-decoration: none; }
+.theme-toggle { height: 30px; display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; padding: 0 8px; border: 1px solid var(--line-soft); border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; font-size: 10.5px; white-space: nowrap; }
+.theme-toggle:hover { color: var(--text); border-color: rgba(56, 189, 248, 0.35); }
 
 /* workspace */
 .workspace {
@@ -369,12 +377,19 @@ details.fold > summary { cursor: pointer; color: #a6bfda; font-size: 11px; }
 
 
 _TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<script>
+try {
+  document.documentElement.dataset.theme = localStorage.getItem("racon-theme") === "light" ? "light" : "dark";
+} catch (err) {
+  document.documentElement.dataset.theme = "dark";
+}
+</script>
 <title>Racon · Attack surface graph</title>
 <style>%%STYLE%%</style>
 </head>
@@ -403,6 +418,11 @@ _TEMPLATE = r"""<!DOCTYPE html>
     <span id="tool-version" class="version-pill"></span>
     <span id="generated-at" class="generated"></span>
   </div>
+  <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch to light mode" title="Switch to light mode">
+    <span class="theme-icon theme-sun" aria-hidden="true">☀</span>
+    <span class="theme-icon theme-moon" aria-hidden="true">☾</span>
+    <span id="theme-label">Light</span>
+  </button>
   <nav class="top-links" aria-label="Report files">
     <a class="top-link" href="report.md" target="_blank" rel="noopener">report.md ↗</a>
     <a class="top-link" href="findings.json" target="_blank" rel="noopener">findings.json ↗</a>
@@ -617,6 +637,25 @@ _SCRIPT = r"""
   var graphHint = $(".graph-hint");
   var graphCaption = $("#graph-caption");
   var findingsToggle = $("#findings-toggle");
+  var themeToggle = $("#theme-toggle");
+  var themeLabel = $("#theme-label");
+
+  function currentTheme() {
+    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  }
+  function updateThemeToggle() {
+    var next = currentTheme() === "dark" ? "light" : "dark";
+    var action = "Switch to " + next + " mode";
+    themeToggle.setAttribute("aria-label", action);
+    themeToggle.title = action;
+    if (themeLabel) themeLabel.textContent = next === "light" ? "Light" : "Dark";
+  }
+  function setTheme(theme) {
+    document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
+    try { localStorage.setItem("racon-theme", document.documentElement.dataset.theme); } catch (err) { /* storage unavailable */ }
+    updateThemeToggle();
+  }
+  updateThemeToggle();
 
   function svcVersion(svc) {
     return [svc.product, svc.version, svc.extrainfo].filter(Boolean).join(" ");
@@ -1248,6 +1287,9 @@ _SCRIPT = r"""
       state.showFindings = !state.showFindings && counts.findings > 0;
       updateFilterUI();
       afterGraphFilterChange();
+    });
+    themeToggle.addEventListener("click", function () {
+      setTheme(currentTheme() === "dark" ? "light" : "dark");
     });
     $("#zoom-in").addEventListener("click", function () { zoomCenter(1.25); });
     $("#zoom-out").addEventListener("click", function () { zoomCenter(0.8); });

@@ -196,6 +196,15 @@ def test_html_report_handles_empty_scan():
     assert 'id="graph-empty"' in html
 
 
+def test_html_report_has_theme_toggle_and_light_theme():
+    html = render_html(build_payload(sample_result(), FIXED_TIME))
+    assert '<html lang="en" data-theme="dark">' in html
+    assert 'id="theme-toggle"' in html
+    assert 'id="theme-label"' in html
+    assert "racon-theme" in html
+    assert 'html[data-theme="light"] { filter: invert(0.92) hue-rotate(180deg)' in html
+
+
 def test_markdown_handles_empty_scan():
     payload = build_payload(RunResult(scan=parse_nmap_xml(FIXTURES / "empty_scan.xml")), FIXED_TIME)
     markdown = render_markdown(payload)

@@ -92,6 +92,7 @@ xdg-open results/<scan-name>/report.html
 - **Click a host, port or finding:** the right-hand inspector shows the full story. A port shows product/version, CPEs, severity summary, every finding (severity, confidence, category, CVE chips, evidence, artifact links, next steps), raw NSE script output in collapsible blocks, and warnings. Hosts show addresses, hostnames, OS matches, services, host-level findings/scripts and warnings.
 - **Search** (press `/`) across hosts, ports, services, CVEs and evidence text; matching nodes stay bright while others dim. The Scope tree on the left lists every host and port and jumps straight to it.
 - **Severity chips** and the **Show findings on graph** switch filter finding nodes. They affect the graph only — the inspector always lists every finding for the selected host/port.
+- **Dark and light themes** — the button in the header switches themes; the choice is remembered in the browser (when local storage is available).
 - The complete `findings.json` payload is embedded in the page, so `report.html` works on its own (the `report.md` and `findings.json` links open the neighbouring files). Artifact links are relative to the report directory. The page makes no network requests.
 
 ## Usage
