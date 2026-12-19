@@ -41,28 +41,34 @@ def test_help_flag():
     assert "--ssh-user" in result.output
     assert "--smtp-domain" in result.output
     assert "--smtp-users" in result.output
+    assert "--snmp-community" in result.output
+    assert "--snmp-communities" in result.output
 
 
 def test_loopback_scan_writes_outputs(workdir: Path):
     """End-to-end CLI run against a loopback banner sender only."""
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.bind(("127.0.0.1", 0))
-    server.listen(1)
-    server.settimeout(5)
+    server.listen(8)
+    server.settimeout(0.2)
     port = server.getsockname()[1]
     banner = b"SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u2\r\n"
+    stop = threading.Event()
 
     def serve() -> None:
-        try:
-            conn, _ = server.accept()
-        except OSError:
-            return
-        with conn:
+        while not stop.is_set():
             try:
-                conn.sendall(banner)
-                conn.shutdown(socket.SHUT_WR)
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
             except OSError:
-                pass
+                break
+            with conn:
+                try:
+                    conn.sendall(banner)
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
@@ -94,6 +100,7 @@ def test_loopback_scan_writes_outputs(workdir: Path):
             ],
         )
     finally:
+        stop.set()
         server.close()
         thread.join(timeout=2)
 
@@ -108,9 +115,15 @@ def test_loopback_scan_writes_outputs(workdir: Path):
     data = json.loads((out / "findings.json").read_text(encoding="utf-8"))
     assert data["summary"]["hosts"] == 1
     assert data["summary"]["open_services"] == 1
-    assert data["summary"]["findings"] == 1
-    assert data["findings"][0]["title"] == "Service banner disclosed"
-    assert data["findings"][0]["evidence"][0]["excerpt"].startswith("SSH-2.0-OpenSSH")
+    assert data["summary"]["findings"] == 2
+    titles = {finding["title"] for finding in data["findings"]}
+    assert titles == {"Service banner disclosed", "SSH server: OpenSSH_9.2p1"}
+    service_banner = next(
+        finding
+        for finding in data["findings"]
+        if finding["title"] == "Service banner disclosed"
+    )
+    assert service_banner["evidence"][0]["excerpt"].startswith("SSH-2.0-OpenSSH")
 
 
 def test_invalid_scan_exits_with_error(workdir: Path):
@@ -609,6 +622,81 @@ def test_deep_accepts_smtp_options(workdir: Path):
             "lab.test",
             "--smtp-users",
             str(users),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (out / "report.md").exists()
+
+
+def test_snmp_options_require_deep(workdir: Path):
+    communities = workdir / "communities.txt"
+    communities.write_text("public\nprivate\n", encoding="utf-8")
+    for args in (
+        ["--snmp-community", "public"],
+        ["--snmp-communities", str(communities)],
+    ):
+        result = runner.invoke(
+            app,
+            [
+                str(FIXTURES / "empty_scan.xml"),
+                "--output",
+                str(workdir / "out"),
+                *args,
+            ],
+        )
+        assert result.exit_code == 2
+        assert "only used with --deep" in result.output
+
+
+def test_snmp_community_options_conflict(workdir: Path):
+    communities = workdir / "communities.txt"
+    communities.write_text("public\n", encoding="utf-8")
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+            "--deep",
+            "--snmp-community",
+            "public",
+            "--snmp-communities",
+            str(communities),
+        ],
+    )
+    assert result.exit_code == 2
+    assert "cannot be combined" in result.output
+
+
+def test_snmp_communities_missing_file(workdir: Path):
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+            "--deep",
+            "--snmp-communities",
+            str(workdir / "missing-communities.txt"),
+        ],
+    )
+    assert result.exit_code == 2
+    assert "cannot read SNMP community list" in result.output
+
+
+def test_deep_accepts_snmp_options(workdir: Path):
+    communities = workdir / "communities.txt"
+    communities.write_text("public\nprivate\n", encoding="utf-8")
+    out = workdir / "out"
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(out),
+            "--deep",
+            "--snmp-communities",
+            str(communities),
         ],
     )
     assert result.exit_code == 0, result.output

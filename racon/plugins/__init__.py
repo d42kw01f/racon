@@ -20,6 +20,9 @@ def default_plugins(
     smtp_deep: bool = False,
     smtp_domain: str | None = None,
     smtp_users: str | None = None,
+    snmp_deep: bool = False,
+    snmp_community: str | None = None,
+    snmp_communities: str | None = None,
 ) -> list[ServicePlugin]:
     """Return the service plugins shipped with this version.
 
@@ -31,6 +34,7 @@ def default_plugins(
     from .dns import DnsPlugin
     from .ssh import SshPlugin
     from .smtp import SmtpPlugin
+    from .snmp import SnmpPlugin
 
     return [
         FtpPlugin(
@@ -46,6 +50,11 @@ def default_plugins(
         DnsPlugin(domain=dns_domain, deep=dns_deep),
         SshPlugin(deep=ssh_deep, user=ssh_user),
         SmtpPlugin(deep=smtp_deep, domain=smtp_domain, users=smtp_users),
+        SnmpPlugin(
+            deep=snmp_deep,
+            community=snmp_community,
+            communities=snmp_communities,
+        ),
     ]
 
 

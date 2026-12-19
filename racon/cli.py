@@ -201,7 +201,7 @@ def scan(
             "--deep",
             help=(
                 "Deep non-destructive enumeration: FTP curated credentials plus "
-                "SMB and SSH tool runs including Nmap NSE scripts."
+                "SMB, SSH, SMTP and SNMP tool runs including Nmap NSE scripts."
             ),
         ),
     ] = False,
@@ -328,6 +328,26 @@ def scan(
             ),
         ),
     ] = None,
+    snmp_community: Annotated[
+        Optional[str],
+        typer.Option(
+            "--snmp-community",
+            help=(
+                "SNMP community string to use directly for --deep enumeration "
+                "(skips community discovery)."
+            ),
+        ),
+    ] = None,
+    snmp_communities: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--snmp-communities",
+            help=(
+                "Community-string wordlist for the --deep Nmap snmp-brute "
+                "discovery (one per line, only with --deep)."
+            ),
+        ),
+    ] = None,
     version: Annotated[
         bool,
         typer.Option(
@@ -392,6 +412,32 @@ def scan(
                 err=True,
             )
             raise typer.Exit(code=2)
+    snmp_community = (snmp_community or "").strip() or None
+    if snmp_community is not None and not deep:
+        typer.echo(
+            "Error: --snmp-community is only used with --deep.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if snmp_communities is not None:
+        if snmp_community is not None:
+            typer.echo(
+                "Error: --snmp-community and --snmp-communities cannot be combined.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if not deep:
+            typer.echo(
+                "Error: --snmp-communities is only used with --deep.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if not snmp_communities.is_file():
+            typer.echo(
+                f"Error: cannot read SNMP community list: {snmp_communities}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
     smb_user = (smb_user or "").strip() or None
     smb_domain = (smb_domain or "").strip() or None
     if smb_user is None and (smb_password is not None or smb_domain is not None):
@@ -441,6 +487,11 @@ def scan(
         smtp_deep=deep,
         smtp_domain=smtp_domain,
         smtp_users=str(smtp_users) if smtp_users is not None else None,
+        snmp_deep=deep,
+        snmp_community=snmp_community,
+        snmp_communities=(
+            str(snmp_communities) if snmp_communities is not None else None
+        ),
         smb_username=smb_user,
         smb_password=smb_password,
         smb_domain=smb_domain,

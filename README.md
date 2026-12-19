@@ -15,6 +15,7 @@ Racon reads an Nmap XML scan, automatically enumerates the open services it find
 | **DNS** (53/UDP or TCP) | `version.bind`, recursion check, NS/SOA/A/AAAA/MX/TXT enumeration and AXFR for a known domain | No extra checks — these already run by default |
 | **SSH** (22) | Banner/version parsing; NSE reuse: algorithms, host keys, authentication methods, SSHv1 | Runs SSH NSE scripts; `ssh-audit`; `ssh-keyscan` host keys with SHA256 fingerprints |
 | **SMTP** (25, 465, 587) | Native banner + `EHLO` capability/AUTH parsing (implicit TLS on 465); NSE reuse: commands, enumerated users, NTLM info, open relay, `smtp-vuln-*` VULNERABLE results | Runs `smtp-commands`, `smtp-enum-users`, `smtp-ntlm-info`, `smtp-open-relay` via Nmap; MX/SPF/DMARC lookups for `--smtp-domain` |
+| **SNMP** (161/UDP) | NSE reuse: `snmp-brute` communities, `snmp-info`, `snmp-sysdescr`, interfaces, netstat, processes, Windows system/users/shares/services/software | Runs `snmp-brute` for community discovery, then enumerates with Nmap SNMP scripts using the first valid community (or `--snmp-community`) |
 
 **HTTP/HTTPS is intentionally not covered** — use manual tools for web. Other services and AD-specific enumeration (LDAP, Kerberos, AD CS) are not implemented yet. Racon only works on ports present in the input XML; it does not discover hosts or scan ports itself (except the optional single-target FTP probe described below).
 
@@ -32,6 +33,7 @@ Optional tools for `--deep` (missing tools are reported as warnings and skipped)
 | SMB | `nmap`, `smbclient`, `smbmap`, `enum4linux-ng` or `enum4linux` |
 | SSH | `nmap`, `ssh-audit`, `ssh-keyscan` (from `openssh-client`) |
 | SMTP | `nmap` (SMTP NSE scripts) |
+| SNMP | `nmap` (SNMP NSE scripts; `snmp-brute` may need root / raw-packet privileges) |
 
 On Kali these are available from apt. Install the ones you need, for example:
 
@@ -74,7 +76,7 @@ racon scan.xml --deep
 less results/scan/report.md
 ```
 
-A default Nmap scan only covers the top ports. Use `-p-` (and UDP scanning where relevant, e.g. DNS/53) if you want Racon to see those services. Racon does not rescan the target.
+A default Nmap scan only covers the top ports. Use `-p-` (and UDP scanning where relevant, e.g. DNS/53, SNMP/161) if you want Racon to see those services. Racon does not rescan the target.
 
 ## Usage
 
@@ -92,6 +94,8 @@ racon scan.xml --deep --smb-user alice --smb-password 'pw' --smb-domain LAB
 racon scan.xml --deep --ssh-user alice          # username for ssh-auth-methods
 racon scan.xml --smtp-domain lab.test           # EHLO domain + deep MX/SPF/DMARC lookups
 racon scan.xml --deep --smtp-users users.txt    # userdb for Nmap smtp-enum-users
+racon scan.xml --deep --snmp-community public   # skip community discovery
+racon scan.xml --deep --snmp-communities communities.txt
 racon scan.xml --timeout 3 --workers 4 --output results/my-box
 ```
 
@@ -117,6 +121,8 @@ Run `racon --help` for the complete option list.
 | `--ssh-user USER` | Username passed to Nmap's `ssh-auth-methods`; only valid with `--deep`. |
 | `--smtp-domain NAME` | Domain used in the SMTP `EHLO`, Nmap `smtp.domain`, and deep MX/SPF/DMARC lookups. |
 | `--smtp-users FILE` | Username list (one per line) passed to Nmap `smtp-enum-users` as `userdb`; only valid with `--deep`. |
+| `--snmp-community TEXT` | Community string to use directly for SNMP deep enumeration (skips `snmp-brute`); only valid with `--deep`. |
+| `--snmp-communities FILE` | Community-string wordlist passed to Nmap `snmp-brute` as `snmp-brute.communitiesdb`; only valid with `--deep` and not combinable with `--snmp-community`. |
 | `--nmap-ftp TARGET` | Run `nmap -Pn -sV -p 21 -oX - TARGET` first, then analyze. Single IP/hostname only. |
 | `--nmap-timeout SECONDS` | Timeout for the live FTP probe (default 120). |
 
@@ -128,6 +134,7 @@ Run `racon --help` for the complete option list.
 - **SMB:** runs `smb2-security-mode,smb-security-mode,smb-protocols,smb-enum-shares,smb-enum-users,smb-enum-groups,smb-enum-domains,smb-os-discovery,smb-vuln-ms17-010` via Nmap; then `smbclient -L` null-session listing, `smbmap`, and `enum4linux-ng -A` (or `enum4linux -a`). Tool output is parsed into findings and saved as raw artifacts.
 - **SSH:** runs `ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1` via Nmap; `ssh-audit` for weak/legacy algorithms; `ssh-keyscan` for host keys (SHA256 fingerprints computed locally).
 - **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `--smtp-domain`, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `--smtp-users`, passes `userdb=…` to `smtp-enum-users`.
+- **SNMP:** runs `snmp-brute` over UDP (Nmap's bundled community list by default, or `--snmp-communities FILE`) to find valid community strings. If one is found — or if `--snmp-community` is supplied — runs `snmp-info,snmp-sysdescr,snmp-interfaces,snmp-netstat,snmp-processes,snmp-win32-system,snmp-win32-users,snmp-win32-shares,snmp-win32-services,snmp-win32-software` with `creds.snmp=<community>,snmp.version=v2c`.
 - **DNS:** checks are already active in the default run; `--deep` only adds a warning when no domain is known for record/AXFR checks.
 
 Deep tools run anonymously unless credentials are supplied. For SMB:
@@ -170,6 +177,25 @@ Reused NSE output becomes:
 - `smtp-vuln-*` with a VULNERABLE result → **high / likely** finding (the NSE script id is used as the finding id)
 
 Deep mode runs the four enumeration scripts above with Nmap and saves `smtp-nse.xml`. The Nmap `userdb` for `smtp-enum-users` can be set with `--smtp-users FILE`; the default Nmap user database is used otherwise. With `--smtp-domain` on the primary SMTP service, deep mode also looks up **MX**, **SPF** (TXT starting `v=spf1`) and **DMARC** (TXT at `_dmarc.<domain>`) via the system DNS resolver and writes `smtp-mail-dns.txt`. No SMTP emails are sent, and no SMTP authentication/password guessing is performed.
+
+### SNMP notes
+
+The SNMP plugin matches services named `snmp`, or port 161/UDP. Without `--deep`, it only parses NSE output already present in the scan XML:
+
+- `snmp-brute` valid community lines (`public - Valid credentials`) → **high / confirmed** `snmp-community` “SNMP community string accepted”
+- `snmp-info`, `snmp-sysdescr`, `snmp-interfaces`, `snmp-netstat`, `snmp-processes`, `snmp-win32-system`, `snmp-win32-users`, `snmp-win32-shares`, `snmp-win32-services`, `snmp-win32-software` → an **info** finding per script, with raw output saved as `snmp-<script>-nse.txt`
+
+With `--deep`, Racon runs two Nmap stages over UDP:
+
+1. `nmap -Pn -sU -p <port> --script snmp-brute [--script-args snmp-brute.communitiesdb=FILE] -oX - HOST`
+   - default community list: Nmap's bundled `nselib/data/snmpcommunities.lst`
+   - raw XML saved as `snmp-brute.xml`
+2. with the first valid community (or `--snmp-community`), runs the enumeration script set above using `--script-args creds.snmp=<community>,snmp.version=v2c`
+   - raw XML saved as `snmp-enum.xml`
+
+`--snmp-community` skips stage 1. `--snmp-community` and `--snmp-communities` are mutually exclusive. A valid community discovered through `snmp-brute` becomes the **high / confirmed** `snmp-community` finding. UDP scanning and `snmp-brute` generally require root/raw-socket privileges on Kali. Racon never calls `snmpset`, never checks write access, and does not query trap port 162/UDP.
+
+**Not implemented:** SNMPv3 username/auth/priv credential guessing or offline cracking, Metasploit `snmp_login`/`snmp_enum*`, `onesixtyone`/`snmp-check`/`snmpwalk` wrappers, SNMP write tests or device configuration changes.
 
 ### Interactive SMB client (`racon-smb`)
 
@@ -245,8 +271,8 @@ This starts fake services on loopback (including a pyftpdlib anonymous FTP serve
 
 Racon is a **non-destructive enumeration** tool, not an exploitation framework.
 
-- **Not implemented yet:** HTTP/HTTPS, databases, SNMP, NFS/RPC, RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
-- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts.
+- **Not implemented yet:** HTTP/HTTPS, databases, NFS/RPC, RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
+- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only.
 - **Never automated:** exploitation, post-exploitation, write tests, file content downloads, password brute force beyond the bounded FTP tiers/opt-in wordlist.
 - The generic banner grab runs on open TCP ports only. UDP services are inventory-only except DNS.
 - Deep-tool output formats can vary by version; tests use mocked tool subprocesses and loopback fixture servers. Real Kali/tool smoke testing is recommended before relying on a new environment.
@@ -279,7 +305,8 @@ racon/
 │   ├── smb.py        SMB checks
 │   ├── dns.py        DNS checks
 │   ├── ssh.py        SSH checks
-│   └── smtp.py       SMTP checks
+│   ├── smtp.py       SMTP checks
+│   └── snmp.py       SNMP checks
 └── report/           JSON payload + Markdown renderer
 tests/                fixtures, tests and loopback test servers
 examples/local_demo.py
