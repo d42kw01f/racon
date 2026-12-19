@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "racon"
-version = "0.14.0"
+version = "0.15.0"
 description = "Local, evidence-backed service enumeration companion for CTF/OSCP labs."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,6 +12,7 @@ dependencies = [
     "typer>=0.12",
     "defusedxml>=0.7.1",
     "dnspython>=2.6",
+    "rich>=13",
 ]
 
 [project.optional-dependencies]

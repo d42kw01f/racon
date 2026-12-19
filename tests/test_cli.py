@@ -43,6 +43,7 @@ def test_help_flag():
     assert "--smtp-users" in result.output
     assert "--snmp-community" in result.output
     assert "--snmp-communities" in result.output
+    assert "--plain" in result.output
 
 
 def test_loopback_scan_writes_outputs(workdir: Path):
@@ -177,6 +178,73 @@ def test_empty_scan_succeeds(workdir: Path):
     assert "0 host(s)" in result.output
     assert (out / "report.md").exists()
     assert (out / "report.html").exists()
+
+
+def test_interactive_terminal_dashboard_path(workdir: Path, monkeypatch):
+    monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
+    out = workdir / "out"
+    result = runner.invoke(
+        app, [str(FIXTURES / "empty_scan.xml"), "--output", str(out)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "SCAN COMPLETE" in result.output
+    assert "Interactive graph" in result.output
+    assert "report.html" in result.output
+    assert (out / "report.html").exists()
+
+
+def test_plain_disables_interactive_dashboard(workdir: Path, monkeypatch):
+    monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
+    out = workdir / "out"
+    result = runner.invoke(
+        app,
+        [str(FIXTURES / "empty_scan.xml"), "--output", str(out), "--plain"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "SCAN COMPLETE" not in result.output
+    assert "Summary" in result.output
+
+
+def test_interactive_answers_are_wired_into_plugins(workdir: Path, monkeypatch):
+    from racon.terminal import OptionalInputs
+
+    captured = {}
+    monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
+    monkeypatch.setattr(
+        "racon.cli.collect_optional_inputs",
+        lambda scan, console, *, deep, current: OptionalInputs(
+            smb_user="bob",
+            smb_password="secret",
+            smb_domain="LAB",
+            dns_domain="Lab.Test.",
+            ssh_user="alice",
+            smtp_domain="Mail.Lab.Test.",
+            snmp_community="public",
+        ),
+    )
+
+    def fake_default_plugins(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr("racon.cli.default_plugins", fake_default_plugins)
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--deep",
+            "--output",
+            str(workdir / "out"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["smb_username"] == "bob"
+    assert captured["smb_password"] == "secret"
+    assert captured["smb_domain"] == "LAB"
+    assert captured["dns_domain"] == "lab.test"
+    assert captured["ssh_user"] == "alice"
+    assert captured["smtp_domain"] == "mail.lab.test"
+    assert captured["snmp_community"] == "public"
 
 
 def test_invalid_auth_tier_is_rejected(workdir: Path):

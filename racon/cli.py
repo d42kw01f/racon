@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Optional
@@ -28,6 +30,12 @@ from .nmap_probe import (
 )
 from .plugins import default_plugins
 from .report import write_reports
+from .terminal import (
+    OptionalInputs,
+    ScanDashboard,
+    collect_optional_inputs,
+    print_completion,
+)
 
 app = typer.Typer(
     name="racon",
@@ -41,6 +49,11 @@ def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"racon {__version__}")
         raise typer.Exit()
+
+
+def _interactive_terminal() -> bool:
+    """Whether it is safe to use a live display and read interactive answers."""
+    return bool(sys.stdin.isatty() and sys.stdout.isatty())
 
 
 def _default_output_dir(scan_path: Path) -> Path:
@@ -204,6 +217,16 @@ def scan(
             help=(
                 "Deep non-destructive enumeration: FTP curated credentials plus "
                 "SMB, SSH, SMTP, SNMP and NFS/RPC tool runs including Nmap NSE scripts."
+            ),
+        ),
+    ] = False,
+    plain: Annotated[
+        bool,
+        typer.Option(
+            "--plain",
+            help=(
+                "Disable the live terminal dashboard and optional interactive "
+                "input prompts (classic log output for scripts/CI)."
             ),
         ),
     ] = False,
@@ -478,28 +501,6 @@ def scan(
         except (OSError, ValueError) as exc:
             typer.echo(f"Error: cannot load FTP directory wordlist: {exc}", err=True)
             raise typer.Exit(code=2)
-    plugin_list = default_plugins(
-        ftp_dir_wordlist=dir_wordlist,
-        ftp_dir_enum=not no_ftp_dir_enum,
-        smb_deep=deep,
-        dns_domain=dns_domain,
-        dns_deep=deep,
-        ssh_deep=deep,
-        ssh_user=ssh_user,
-        smtp_deep=deep,
-        smtp_domain=smtp_domain,
-        smtp_users=str(smtp_users) if smtp_users is not None else None,
-        snmp_deep=deep,
-        snmp_community=snmp_community,
-        snmp_communities=(
-            str(snmp_communities) if snmp_communities is not None else None
-        ),
-        rpc_deep=deep,
-        smb_username=smb_user,
-        smb_password=smb_password,
-        smb_domain=smb_domain,
-    )
-
     input_label: str
     if nmap_ftp is not None:
         try:
@@ -532,15 +533,121 @@ def scan(
         )
         input_label = str(scan_file)
 
-    try:
-        result = run_scan(
+    interactive = not plain and _interactive_terminal()
+    console = None
+    if interactive:
+        from rich.console import Console
+
+        console = Console()
+        answers = collect_optional_inputs(
             parsed,
-            output_dir,
-            timeout=timeout,
-            workers=workers,
-            plugins=plugin_list,
-            auth=auth_config,
+            console,
+            deep=deep,
+            current=OptionalInputs(
+                smb_user=smb_user,
+                smb_password=smb_password,
+                smb_domain=smb_domain,
+                dns_domain=dns_domain,
+                ssh_user=ssh_user,
+                smtp_domain=smtp_domain,
+                snmp_community=snmp_community,
+                snmp_communities=(
+                    str(snmp_communities)
+                    if snmp_communities is not None
+                    else None
+                ),
+            ),
         )
+        if smb_user is None and answers.smb_user:
+            smb_user = answers.smb_user.strip() or None
+            if smb_user and answers.smb_password:
+                smb_password = answers.smb_password
+            if smb_user and answers.smb_domain:
+                smb_domain = answers.smb_domain.strip() or None
+        if ssh_user is None and answers.ssh_user:
+            ssh_user = answers.ssh_user.strip() or None
+        if snmp_community is None and answers.snmp_community:
+            snmp_community = answers.snmp_community.strip() or None
+        if dns_domain is None and answers.dns_domain:
+            candidate = answers.dns_domain.strip().rstrip(".").lower()
+            if not candidate or re.fullmatch(r"[a-z0-9_.-]+", candidate) is None:
+                typer.echo(
+                    "Error: DNS domain must be a domain name such as example.local.",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+            dns_domain = candidate
+        if smtp_domain is None and answers.smtp_domain:
+            candidate = answers.smtp_domain.strip().rstrip(".").lower()
+            if not candidate or re.fullmatch(r"[a-z0-9_.-]+", candidate) is None:
+                typer.echo(
+                    "Error: SMTP domain must be a domain name such as example.local.",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+            smtp_domain = candidate
+
+    plugin_list = default_plugins(
+        ftp_dir_wordlist=dir_wordlist,
+        ftp_dir_enum=not no_ftp_dir_enum,
+        smb_deep=deep,
+        dns_domain=dns_domain,
+        dns_deep=deep,
+        ssh_deep=deep,
+        ssh_user=ssh_user,
+        smtp_deep=deep,
+        smtp_domain=smtp_domain,
+        smtp_users=str(smtp_users) if smtp_users is not None else None,
+        snmp_deep=deep,
+        snmp_community=snmp_community,
+        snmp_communities=(
+            str(snmp_communities) if snmp_communities is not None else None
+        ),
+        rpc_deep=deep,
+        smb_username=smb_user,
+        smb_password=smb_password,
+        smb_domain=smb_domain,
+    )
+
+    mode_label = (
+        f"{'deep' if deep else 'standard'} · "
+        f"{workers} worker{'s' if workers != 1 else ''} · "
+        f"auth {auth_config.tier.value}"
+    )
+    scan_started = time.monotonic()
+    try:
+        if interactive and console is not None:
+            dashboard = ScanDashboard(
+                input_label=input_label,
+                scan=parsed,
+                version=__version__,
+                mode_label=mode_label,
+                console=console,
+            )
+            try:
+                with dashboard:
+                    result = run_scan(
+                        parsed,
+                        output_dir,
+                        timeout=timeout,
+                        workers=workers,
+                        plugins=plugin_list,
+                        auth=auth_config,
+                        on_event=dashboard.handle,
+                    )
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Scan cancelled.[/]")
+                raise typer.Exit(code=130)
+        else:
+            result = run_scan(
+                parsed,
+                output_dir,
+                timeout=timeout,
+                workers=workers,
+                plugins=plugin_list,
+                auth=auth_config,
+            )
+        scan_elapsed = time.monotonic() - scan_started
         json_path, md_path, html_path = write_reports(
             result, output_dir, generated_at=datetime.now(timezone.utc)
         )
@@ -548,9 +655,20 @@ def scan(
         typer.echo(f"Error: cannot write results to {output_dir}: {exc}", err=True)
         raise typer.Exit(code=1)
 
-    _print_summary(
-        result, input_label, json_path, md_path, html_path, auth_config
-    )
+    if interactive and console is not None:
+        print_completion(
+            result,
+            input_label=input_label,
+            json_path=json_path,
+            md_path=md_path,
+            html_path=html_path,
+            elapsed=scan_elapsed,
+            console=console,
+        )
+    else:
+        _print_summary(
+            result, input_label, json_path, md_path, html_path, auth_config
+        )
 
 
 def main() -> None:

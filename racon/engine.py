@@ -51,10 +51,60 @@ class _Job:
     runner: JobRunner
 
 
+@dataclass(frozen=True)
+class JobInfo:
+    """Public, UI-friendly description of a scheduled check."""
+
+    host: str
+    port: int
+    protocol: str
+    service: str
+    check: str
+
+    @property
+    def target(self) -> str:
+        return f"{self.host}:{self.port}/{self.protocol}"
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    """A scheduling event emitted by :func:`run_scan`."""
+
+    phase: str  # "planned", "started" or "finished"
+    job: JobInfo
+    findings: int = 0
+    warnings: int = 0
+
+
+ProgressCallback = Callable[[ProgressEvent], None]
+
+
 @dataclass
 class _Outcome:
     findings: list[Finding] = field(default_factory=list)
     warnings: list[RunWarning] = field(default_factory=list)
+
+
+def _job_info(job: _Job) -> JobInfo:
+    return JobInfo(
+        host=job.host.address,
+        port=job.service.port,
+        protocol=job.service.protocol,
+        service=job.service.display_name,
+        check=job.check,
+    )
+
+
+def _notify_progress(
+    callback: ProgressCallback | None, event: ProgressEvent
+) -> None:
+    if callback is None:
+        return
+    try:
+        callback(event)
+    except Exception:
+        # Presentation must never break a scan.
+        pass
 
 
 def _banner_check(ctx: CheckContext) -> list[Finding]:
@@ -230,11 +280,14 @@ def run_scan(
     workers: int = DEFAULT_WORKERS,
     plugins: Iterable[ServicePlugin] | None = None,
     auth: AuthConfig | None = None,
+    on_event: ProgressCallback | None = None,
 ) -> RunResult:
     """Run all checks for ``scan`` and write raw artifacts under ``output_dir``.
 
     ``plugins=None`` uses the plugins shipped with Racon; pass a list to run
     custom plugins instead. ``auth=None`` uses the default ``anon`` tier.
+    ``on_event`` can observe planned/started/finished scheduling events
+    without changing the result.
     """
     if timeout <= 0:
         raise ValueError("timeout must be greater than 0")
@@ -263,13 +316,33 @@ def run_scan(
                     )
                 )
 
+    for job in jobs:
+        _notify_progress(
+            on_event, ProgressEvent("planned", _job_info(job))
+        )
+
+    def run_with_progress(job: _Job) -> _Outcome:
+        info = _job_info(job)
+        _notify_progress(on_event, ProgressEvent("started", info))
+        outcome = _execute_job(job, run_dir, timeout, auth_config)
+        _notify_progress(
+            on_event,
+            ProgressEvent(
+                "finished",
+                info,
+                findings=len(outcome.findings),
+                warnings=len(outcome.warnings),
+            ),
+        )
+        return outcome
+
     outcomes: list[_Outcome] = []
     if jobs:
         with ThreadPoolExecutor(
             max_workers=min(workers, len(jobs)), thread_name_prefix="racon"
         ) as pool:
             futures = [
-                pool.submit(_execute_job, job, run_dir, timeout, auth_config)
+                pool.submit(run_with_progress, job)
                 for job in jobs
             ]
             for future in as_completed(futures):

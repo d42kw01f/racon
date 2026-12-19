@@ -350,3 +350,58 @@ def test_empty_scan_creates_no_findings_or_warnings(workdir: Path) -> None:
     assert result.findings == []
     assert result.warnings == []
     assert (workdir).is_dir()
+
+
+def test_run_scan_emits_progress_events(workdir: Path) -> None:
+    events = []
+
+    class ProgressPlugin(ServicePlugin):
+        name = "progress-demo"
+        service_names = frozenset({"progress-demo"})
+
+        def run(self, host, service, ctx):
+            return []
+
+    result = run_scan(
+        make_scan(9999, name="progress-demo", protocol="udp"),
+        workdir,
+        timeout=0.2,
+        workers=1,
+        plugins=[ProgressPlugin()],
+        on_event=events.append,
+    )
+    assert result.findings == []
+    assert [event.phase for event in events] == [
+        "planned",
+        "started",
+        "finished",
+    ]
+    assert events[0].job.host == "127.0.0.1"
+    assert events[0].job.port == 9999
+    assert events[0].job.protocol == "udp"
+    assert events[0].job.service == "progress-demo"
+    assert events[0].job.check == "progress-demo"
+    assert events[-1].findings == 0
+    assert events[-1].warnings == 0
+
+
+def test_progress_callback_errors_are_ignored(workdir: Path) -> None:
+    def broken(event):
+        raise RuntimeError("ui bug")
+
+    class ProgressPlugin(ServicePlugin):
+        name = "progress-demo"
+        service_names = frozenset({"progress-demo"})
+
+        def run(self, host, service, ctx):
+            return []
+
+    result = run_scan(
+        make_scan(9999, name="progress-demo", protocol="udp"),
+        workdir,
+        timeout=0.2,
+        workers=1,
+        plugins=[ProgressPlugin()],
+        on_event=broken,
+    )
+    assert result.findings == []

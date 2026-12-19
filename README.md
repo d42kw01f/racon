@@ -39,7 +39,7 @@ Racon reads an Nmap XML scan, automatically enumerates the open services it find
 - Kali Linux or another Linux distribution (the intended runtime)
 - Python **3.11+** and `python3-venv`
 - Nmap (`sudo apt install nmap`) — to produce the XML and for the optional live FTP probe
-- Runtime Python dependencies are installed automatically: Typer, defusedxml, dnspython
+- Runtime Python dependencies are installed automatically: Typer, Rich, defusedxml, dnspython
 
 Optional tools for `--deep` (missing tools are reported as warnings and skipped):
 
@@ -109,6 +109,29 @@ xdg-open results/<scan-name>/report.html
 - **Dark and light themes** — the button in the header switches themes; the choice is remembered in the browser (when local storage is available).
 - The complete `findings.json` payload is embedded in the page, so `report.html` works on its own (the `report.md` and `findings.json` links open the neighbouring files). Artifact links are relative to the report directory. The page makes no network requests.
 
+## Live terminal dashboard
+
+In an interactive terminal, Racon shows the scan while it runs instead of a wall of log lines:
+
+![Racon live terminal dashboard: active checks, recently finished results, and the completion panel with clickable report links](docs/terminal-dashboard.png)
+
+*The live dashboard mid-scan (top) and the final completion panel (bottom).*
+
+- **ACTIVE** lists the checks currently running, with their target, service and check name.
+- **RECENTLY FINISHED** moves each completed check below with a green tick (or a yellow `!` when there were warnings), its finding/warning counts and duration.
+- The progress bar, finished-check total, finding count, warning count and elapsed time update live. When the report is written, a **SCAN COMPLETE** panel shows the summary, top findings and clickable paths for `report.html`, `report.md`, `findings.json` and `raw/`.
+
+### Optional inputs
+
+Before the live scan starts, Racon looks at the parsed XML and offers to collect optional context without rerunning the command:
+
+- **DNS domain** and **SMTP domain** when those services are present;
+- with `--deep`: **SMB username/password/domain**, **SSH username** and **SNMP community**.
+
+Answer `y` at the prompt, fill in only what you need, and leave any answer blank to skip it. Passwords are hidden while typing, and prompts are skipped for values already supplied on the command line. Press Enter at the initial confirmation to skip all optional inputs.
+
+The live dashboard and prompts are only used when stdin and stdout are terminals; pipes, logs and CI get the classic output automatically. Use `--plain` to force the classic output and skip prompts in an interactive terminal.
+
 ## Usage
 
 ```bash
@@ -139,6 +162,7 @@ Run `racon --help` for the complete option list.
 | `SCAN_XML` | Nmap XML scan (`nmap -oX`). Omit when using `--nmap-ftp`. |
 | `-o`, `--output PATH` | Output directory (default `results/<scan-name>/`). |
 | `--deep` | Enable the deep enumeration profile for supported services. |
+| `--plain` | Disable the live terminal dashboard and optional input prompts (classic output). Automatic when not running in a terminal. |
 | `--timeout SECONDS` | Per-check socket timeout (default 5). |
 | `--workers N` | Number of checks run in parallel (default 4). |
 | `--auth none\|anon\|defaults\|wordlist` | FTP login tier. Default: `anon`, or `defaults` when `--deep` is used. |
@@ -348,6 +372,7 @@ racon/
 ├── nmap_probe.py     optional live nmap -Pn -sV -p 21 probe
 ├── smb_protocol.py   minimal SMB2 NEGOTIATE probe + parser
 ├── engine.py         check scheduling, dedupe, artifacts
+├── terminal.py       live terminal dashboard and optional interactive prompts
 ├── auth.py           FTP credential tiers and wordlist loading
 ├── banner.py         generic TCP banner grab
 ├── smb_shell.py      `racon-smb` interactive smbclient wrapper
