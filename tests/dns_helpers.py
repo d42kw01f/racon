@@ -40,16 +40,16 @@ def dns_server(
     zone = zone if zone.endswith(".") else zone + "."
     z = zone.lower()
     # Pick an ephemeral port that is free for both UDP and TCP on loopback.
-    for _attempt in range(50):
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp.bind(("127.0.0.1", 0))
-        port = udp.getsockname()[1]
+    for _attempt in range(100):
         tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.bind(("127.0.0.1", 0))
+        port = tcp.getsockname()[1]
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            tcp.bind(("127.0.0.1", port))
+            udp.bind(("127.0.0.1", port))
         except OSError:
-            udp.close()
             tcp.close()
+            udp.close()
             continue
         break
     else:  # pragma: no cover

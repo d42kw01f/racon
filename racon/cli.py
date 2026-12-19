@@ -308,6 +308,26 @@ def scan(
             ),
         ),
     ] = None,
+    smtp_domain: Annotated[
+        Optional[str],
+        typer.Option(
+            "--smtp-domain",
+            help=(
+                "Domain used in SMTP EHLO/script arguments and for deep "
+                "MX/SPF/DMARC lookups."
+            ),
+        ),
+    ] = None,
+    smtp_users: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--smtp-users",
+            help=(
+                "Username list for the --deep Nmap smtp-enum-users script "
+                "(one per line, only with --deep)."
+            ),
+        ),
+    ] = None,
     version: Annotated[
         bool,
         typer.Option(
@@ -348,6 +368,27 @@ def scan(
         if not dns_domain or re.fullmatch(r"[a-z0-9_.-]+", dns_domain) is None:
             typer.echo(
                 "Error: --dns-domain must be a domain name such as example.local.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+    if smtp_domain is not None:
+        smtp_domain = smtp_domain.strip().rstrip(".").lower()
+        if not smtp_domain or re.fullmatch(r"[a-z0-9_.-]+", smtp_domain) is None:
+            typer.echo(
+                "Error: --smtp-domain must be a domain name such as example.local.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+    if smtp_users is not None:
+        if not deep:
+            typer.echo(
+                "Error: --smtp-users is only used with --deep.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if not smtp_users.is_file():
+            typer.echo(
+                f"Error: cannot read SMTP username list: {smtp_users}",
                 err=True,
             )
             raise typer.Exit(code=2)
@@ -397,6 +438,9 @@ def scan(
         dns_deep=deep,
         ssh_deep=deep,
         ssh_user=ssh_user,
+        smtp_deep=deep,
+        smtp_domain=smtp_domain,
+        smtp_users=str(smtp_users) if smtp_users is not None else None,
         smb_username=smb_user,
         smb_password=smb_password,
         smb_domain=smb_domain,

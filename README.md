@@ -14,6 +14,7 @@ Racon reads an Nmap XML scan, automatically enumerates the open services it find
 | **SMB** (139/445) | NSE reuse: signing, SMBv1, `smb-vuln-*`, shares, OS, users/groups/domains; active SMB2 negotiate signing check | Runs SMB NSE scripts; `smbclient -L` null-session and optional authenticated listing; `smbmap`; `enum4linux[-ng]`; structured share/user/group findings |
 | **DNS** (53/UDP or TCP) | `version.bind`, recursion check, NS/SOA/A/AAAA/MX/TXT enumeration and AXFR for a known domain | No extra checks — these already run by default |
 | **SSH** (22) | Banner/version parsing; NSE reuse: algorithms, host keys, authentication methods, SSHv1 | Runs SSH NSE scripts; `ssh-audit`; `ssh-keyscan` host keys with SHA256 fingerprints |
+| **SMTP** (25, 465, 587) | Native banner + `EHLO` capability/AUTH parsing (implicit TLS on 465); NSE reuse: commands, enumerated users, NTLM info, open relay, `smtp-vuln-*` VULNERABLE results | Runs `smtp-commands`, `smtp-enum-users`, `smtp-ntlm-info`, `smtp-open-relay` via Nmap; MX/SPF/DMARC lookups for `--smtp-domain` |
 
 **HTTP/HTTPS is intentionally not covered** — use manual tools for web. Other services and AD-specific enumeration (LDAP, Kerberos, AD CS) are not implemented yet. Racon only works on ports present in the input XML; it does not discover hosts or scan ports itself (except the optional single-target FTP probe described below).
 
@@ -30,6 +31,7 @@ Optional tools for `--deep` (missing tools are reported as warnings and skipped)
 |---|---|
 | SMB | `nmap`, `smbclient`, `smbmap`, `enum4linux-ng` or `enum4linux` |
 | SSH | `nmap`, `ssh-audit`, `ssh-keyscan` (from `openssh-client`) |
+| SMTP | `nmap` (SMTP NSE scripts) |
 
 On Kali these are available from apt. Install the ones you need, for example:
 
@@ -88,6 +90,8 @@ racon scan.xml --no-ftp-dir-enum
 racon scan.xml --dns-domain lab.test            # DNS records + AXFR target zone
 racon scan.xml --deep --smb-user alice --smb-password 'pw' --smb-domain LAB
 racon scan.xml --deep --ssh-user alice          # username for ssh-auth-methods
+racon scan.xml --smtp-domain lab.test           # EHLO domain + deep MX/SPF/DMARC lookups
+racon scan.xml --deep --smtp-users users.txt    # userdb for Nmap smtp-enum-users
 racon scan.xml --timeout 3 --workers 4 --output results/my-box
 ```
 
@@ -111,6 +115,8 @@ Run `racon --help` for the complete option list.
 | `--dns-domain NAME` | Domain/zone for DNS records and AXFR (otherwise derived from scan hostnames). |
 | `--smb-user`, `--smb-password`, `--smb-domain` | Authenticated SMB deep-tool runs; only valid with `--deep`. Password/domain require a user. |
 | `--ssh-user USER` | Username passed to Nmap's `ssh-auth-methods`; only valid with `--deep`. |
+| `--smtp-domain NAME` | Domain used in the SMTP `EHLO`, Nmap `smtp.domain`, and deep MX/SPF/DMARC lookups. |
+| `--smtp-users FILE` | Username list (one per line) passed to Nmap `smtp-enum-users` as `userdb`; only valid with `--deep`. |
 | `--nmap-ftp TARGET` | Run `nmap -Pn -sV -p 21 -oX - TARGET` first, then analyze. Single IP/hostname only. |
 | `--nmap-timeout SECONDS` | Timeout for the live FTP probe (default 120). |
 
@@ -121,6 +127,7 @@ Run `racon --help` for the complete option list.
 - **FTP:** default FTP credential tier becomes `defaults` (anonymous + 12 curated pairs) unless `--auth` is passed explicitly. Directory enumeration and the version hint still run.
 - **SMB:** runs `smb2-security-mode,smb-security-mode,smb-protocols,smb-enum-shares,smb-enum-users,smb-enum-groups,smb-enum-domains,smb-os-discovery,smb-vuln-ms17-010` via Nmap; then `smbclient -L` null-session listing, `smbmap`, and `enum4linux-ng -A` (or `enum4linux -a`). Tool output is parsed into findings and saved as raw artifacts.
 - **SSH:** runs `ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1` via Nmap; `ssh-audit` for weak/legacy algorithms; `ssh-keyscan` for host keys (SHA256 fingerprints computed locally).
+- **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `--smtp-domain`, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `--smtp-users`, passes `userdb=…` to `smtp-enum-users`.
 - **DNS:** checks are already active in the default run; `--deep` only adds a warning when no domain is known for record/AXFR checks.
 
 Deep tools run anonymously unless credentials are supplied. For SMB:
@@ -149,6 +156,20 @@ After a successful FTP login, Racon checks 30 built-in common directory names re
 ### DNS notes
 
 DNS checks run once per host on the primary DNS service (TCP preferred over UDP when both are present). The domain comes from `--dns-domain` or is derived from scan hostnames (e.g. `dc01.lab.test` also tries `lab.test`). Without a domain, only `version.bind` and the recursion check run. `--deep` then warns and suggests `--dns-domain`.
+
+### SMTP notes
+
+The SMTP plugin matches services named `smtp`, `smtps`, `submission` or `smtp-alt`, and ports 25, 465 and 587. Every default run reads the greeting and sends `EHLO <domain>` (domain from `--smtp-domain`, default `racon.local`), saving the transcript to `smtp-session.txt`. Capabilities and advertised `AUTH` mechanisms become info findings (`smtp-commands`, `smtp-auth-methods`). Port 465 / service name `smtps` uses implicit TLS with certificate verification disabled for enumeration; STARTTLS upgrade is **not** attempted.
+
+Reused NSE output becomes:
+
+- `smtp-commands` → capabilities info
+- `smtp-enum-users` → info `smtp-users-enumerated` (`RCPT, root` / `VRFY, admin` lines)
+- `smtp-ntlm-info` → info `smtp-ntlm-info`
+- `smtp-open-relay` → **high / confirmed** `smtp-open-relay` “SMTP server is an open relay”
+- `smtp-vuln-*` with a VULNERABLE result → **high / likely** finding (the NSE script id is used as the finding id)
+
+Deep mode runs the four enumeration scripts above with Nmap and saves `smtp-nse.xml`. The Nmap `userdb` for `smtp-enum-users` can be set with `--smtp-users FILE`; the default Nmap user database is used otherwise. With `--smtp-domain` on the primary SMTP service, deep mode also looks up **MX**, **SPF** (TXT starting `v=spf1`) and **DMARC** (TXT at `_dmarc.<domain>`) via the system DNS resolver and writes `smtp-mail-dns.txt`. No SMTP emails are sent, and no SMTP authentication/password guessing is performed.
 
 ### Interactive SMB client (`racon-smb`)
 
@@ -224,8 +245,8 @@ This starts fake services on loopback (including a pyftpdlib anonymous FTP serve
 
 Racon is a **non-destructive enumeration** tool, not an exploitation framework.
 
-- **Not implemented yet:** HTTP/HTTPS, SMTP, databases, SNMP, NFS/RPC, RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
-- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force.
+- **Not implemented yet:** HTTP/HTTPS, databases, SNMP, NFS/RPC, RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
+- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts.
 - **Never automated:** exploitation, post-exploitation, write tests, file content downloads, password brute force beyond the bounded FTP tiers/opt-in wordlist.
 - The generic banner grab runs on open TCP ports only. UDP services are inventory-only except DNS.
 - Deep-tool output formats can vary by version; tests use mocked tool subprocesses and loopback fixture servers. Real Kali/tool smoke testing is recommended before relying on a new environment.
@@ -237,7 +258,7 @@ source .venv/bin/activate
 pytest -q
 ```
 
-The suite uses Nmap XML fixtures, loopback servers (FTP, SMB2-negotiate, UDP/TCP DNS with AXFR, SSH banner) and mocked Nmap/smbclient/ssh-audit/ssh-keyscan subprocesses. No external targets are contacted.
+The suite uses Nmap XML fixtures, loopback servers (FTP, SMB2-negotiate, UDP/TCP DNS with AXFR, SSH banner, SMTP plain/implicit TLS) and mocked Nmap/smbclient/ssh-audit/ssh-keyscan subprocesses. No external targets are contacted.
 
 ## Project layout
 
@@ -257,7 +278,8 @@ racon/
 │   ├── ftp.py        FTP checks
 │   ├── smb.py        SMB checks
 │   ├── dns.py        DNS checks
-│   └── ssh.py        SSH checks
+│   ├── ssh.py        SSH checks
+│   └── smtp.py       SMTP checks
 └── report/           JSON payload + Markdown renderer
 tests/                fixtures, tests and loopback test servers
 examples/local_demo.py

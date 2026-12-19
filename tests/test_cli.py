@@ -39,6 +39,8 @@ def test_help_flag():
     assert "--smb-password" in result.output
     assert "--smb-domain" in result.output
     assert "--ssh-user" in result.output
+    assert "--smtp-domain" in result.output
+    assert "--smtp-users" in result.output
 
 
 def test_loopback_scan_writes_outputs(workdir: Path):
@@ -553,6 +555,60 @@ def test_deep_accepts_ssh_user(workdir: Path):
             "--deep",
             "--ssh-user",
             "alice",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (out / "report.md").exists()
+
+
+def test_smtp_users_require_deep(workdir: Path):
+    users = workdir / "smtp-users.txt"
+    users.write_text("root\nadmin\n", encoding="utf-8")
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+            "--smtp-users",
+            str(users),
+        ],
+    )
+    assert result.exit_code == 2
+    assert "only used with --deep" in result.output
+
+
+def test_smtp_users_missing_file(workdir: Path):
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+            "--deep",
+            "--smtp-users",
+            str(workdir / "missing-users.txt"),
+        ],
+    )
+    assert result.exit_code == 2
+    assert "cannot read SMTP username list" in result.output
+
+
+def test_deep_accepts_smtp_options(workdir: Path):
+    users = workdir / "smtp-users.txt"
+    users.write_text("root\nadmin\n", encoding="utf-8")
+    out = workdir / "out"
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(out),
+            "--deep",
+            "--smtp-domain",
+            "lab.test",
+            "--smtp-users",
+            str(users),
         ],
     )
     assert result.exit_code == 0, result.output
