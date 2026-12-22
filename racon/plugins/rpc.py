@@ -7,13 +7,19 @@ Deep checks:
 - run rpcinfo, nfs-showmount, nfs-ls and nfs-statfs with Nmap
 - flag NFS exports accessible to any host and exports writable by the
   current access (from nfs-ls access flags)
+- with nfs_mount (requires root), mount discovered exports read-only,
+  list their files and optionally download readable regular files
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from ..banner import banner_excerpt
@@ -47,6 +53,21 @@ RPC_PORTS = frozenset({111, 2049})
 _DEEP_RPC_SCRIPTS = "rpcinfo,nfs-showmount,nfs-ls,nfs-statfs"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _WRITABLE_ACCESS = {"Modify", "Extend", "Delete"}
+_NFS_MOUNT_OPTIONS = "ro,nolock,soft,timeo=30,retrans=2"
+_NFS_MAX_EXPORTS = 8
+_NFS_FIND_MAX_DEPTH = 6
+_NFS_MAX_LIST_ENTRIES = 1000
+_NFS_DOWNLOAD_MAX_FILES = 20
+_NFS_DOWNLOAD_MAX_BYTES = 2 * 1024 * 1024
+_NFS_DOWNLOAD_MAX_TOTAL_BYTES = 20 * 1024 * 1024
+_NFS_TOOL_TIMEOUT = 30.0
+
+
+@dataclass(frozen=True)
+class NfsEntry:
+    kind: str
+    size: int
+    path: str
 
 
 def parse_nfs_exports(output: str) -> list[dict[str, object]]:
@@ -86,6 +107,30 @@ def parse_nfs_ls_volumes(output: str) -> list[dict[str, object]]:
         writable = any(token in _WRITABLE_ACCESS for token in access)
         volumes.append({"path": path, "access": access, "writable": writable})
     return volumes
+
+
+def parse_nfs_find_listing(output: str) -> list[NfsEntry]:
+    """Parse ``find -printf '%y\\t%s\\t%P\\n'`` output safely."""
+    entries: list[NfsEntry] = []
+    for raw in (output or "").splitlines():
+        parts = raw.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        kind, size_text, path_text = parts
+        if kind not in {"f", "d", "l"}:
+            continue
+        path = path_text.strip()
+        if not path or path in {".", ".."} or path.startswith("/"):
+            continue
+        pure = PurePosixPath(path)
+        if ".." in pure.parts or "." in pure.parts:
+            continue
+        try:
+            size = int(size_text)
+        except ValueError:
+            size = 0
+        entries.append(NfsEntry(kind=kind, size=max(0, size), path=path))
+    return entries
 
 
 def _is_rpc_service(service: Service) -> bool:
@@ -129,10 +174,14 @@ class RpcPlugin(ServicePlugin):
         deep: bool = False,
         tool_timeout: float = 300.0,
         runner: Callable[..., subprocess.CompletedProcess] | None = None,
+        nfs_mount: bool = False,
+        nfs_download: bool = False,
     ) -> None:
         self._deep = deep
         self._tool_timeout = tool_timeout
         self._runner = runner
+        self._nfs_mount = nfs_mount or nfs_download
+        self._nfs_download = nfs_download
 
     def run(
         self, host: Host, service: Service, ctx: CheckContext
@@ -148,7 +197,10 @@ class RpcPlugin(ServicePlugin):
             seen.add(key)
             findings.extend(self._nse_findings(host, service, ctx, script))
         if self._deep:
-            findings.extend(self._deep_checks(host, service, ctx))
+            deep_findings, exports = self._deep_checks(host, service, ctx)
+            findings.extend(deep_findings)
+            if self._nfs_mount and exports:
+                findings.extend(self._browse_exports(host, service, ctx, exports))
         return findings
 
     # ---------------------------------------------------------------- NSE
@@ -337,18 +389,19 @@ class RpcPlugin(ServicePlugin):
     # --------------------------------------------------------------- deep
 
     def _run_tool(
-        self, command: list[str]
+        self, command: list[str], *, timeout: float | None = None
     ) -> tuple[int | None, str, str, str | None]:
         run = self._runner or subprocess.run
+        limit = self._tool_timeout if timeout is None else timeout
         try:
             completed = run(
                 command,
                 capture_output=True,
-                timeout=self._tool_timeout,
+                timeout=limit,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return None, "", "", f"timed out after {self._tool_timeout:g}s"
+            return None, "", "", f"timed out after {limit:g}s"
         except OSError as exc:
             return None, "", "", f"could not run: {exc}"
 
@@ -363,11 +416,11 @@ class RpcPlugin(ServicePlugin):
 
     def _deep_checks(
         self, host: Host, service: Service, ctx: CheckContext
-    ) -> list[Finding]:
+    ) -> tuple[list[Finding], list[str]]:
         nmap = shutil.which("nmap")
         if not nmap:
             ctx.warn("deep RPC: nmap not found; NFS/rpcbind enumeration skipped")
-            return []
+            return [], []
         ports = ",".join(str(port) for port in _rpc_ports(host, service))
         command = [
             nmap,
@@ -383,21 +436,25 @@ class RpcPlugin(ServicePlugin):
         code, stdout, stderr, error = self._run_tool(command)
         if error:
             ctx.warn(f"deep RPC NSE: {error}")
-            return []
+            return [], []
         if code != 0:
             detail = " ".join(stderr.split())[:200] or "no stderr"
             ctx.warn(f"deep RPC NSE: nmap exited with code {code}: {detail}")
-            return []
+            return [], []
         if not stdout.strip():
             ctx.warn("deep RPC NSE: nmap returned no XML output")
-            return []
+            return [], []
         ctx.save_artifact("rpc-nse.xml", stdout)
         try:
             parsed_scan = parse_nmap_xml_bytes(stdout.encode("utf-8"))
         except NmapParseError as exc:
             ctx.warn(f"deep RPC NSE: could not parse nmap XML: {exc}")
-            return []
+            return [], []
         findings: list[Finding] = []
+        exports: list[str] = []
+        volumes: list[str] = []
+        seen_exports: set[str] = set()
+        seen_volumes: set[str] = set()
         hosts = [
             item for item in parsed_scan.hosts if item.address == host.address
         ] or parsed_scan.hosts
@@ -414,5 +471,312 @@ class RpcPlugin(ServicePlugin):
                 if key in seen:
                     continue
                 seen.add(key)
+                script_id = (script.id or "").strip().lower()
+                output = script.output or ""
+                if script_id == "nfs-showmount":
+                    for item in parse_nfs_exports(output):
+                        path = str(item["path"])
+                        if path not in seen_exports:
+                            seen_exports.add(path)
+                            exports.append(path)
+                elif script_id == "nfs-ls":
+                    for item in parse_nfs_ls_volumes(output):
+                        path = str(item["path"])
+                        if path not in seen_volumes:
+                            seen_volumes.add(path)
+                            volumes.append(path)
                 findings.extend(self._nse_findings(host, service, ctx, script))
+        return findings, exports or volumes
+
+    @staticmethod
+    def _tool_error_detail(
+        code: int | None,
+        stdout: str,
+        stderr: str,
+        error: str | None,
+    ) -> str:
+        if error:
+            return error
+        detail = " ".join((stderr or stdout).split())[:200]
+        return f"exit code {code}: {detail or 'no output'}"
+
+    def _browse_exports(
+        self,
+        host: Host,
+        service: Service,
+        ctx: CheckContext,
+        exports: list[str],
+    ) -> list[Finding]:
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None or geteuid() != 0:
+            ctx.warn(
+                "NFS browse: mounting exports requires root (run with sudo); skipped"
+            )
+            return []
+        mount_bin = shutil.which("mount")
+        umount_bin = shutil.which("umount")
+        find_bin = shutil.which("find")
+        tools = {"mount": mount_bin, "umount": umount_bin, "find": find_bin}
+        missing = [name for name, path in tools.items() if not path]
+        if missing:
+            ctx.warn(
+                "NFS browse: missing " + ", ".join(missing) + "; skipped"
+            )
+            return []
+        assert mount_bin and umount_bin and find_bin
+
+        selected = exports[:_NFS_MAX_EXPORTS]
+        if len(exports) > len(selected):
+            ctx.warn(
+                f"NFS browse: mounting only the first {_NFS_MAX_EXPORTS} of "
+                f"{len(exports)} exports"
+            )
+        tool_timeout = min(self._tool_timeout, _NFS_TOOL_TIMEOUT)
+        temp_root = Path(tempfile.mkdtemp(prefix="racon-nfs-"))
+        findings: list[Finding] = []
+        common = {
+            "host": host.address,
+            "port": service.port,
+            "protocol": service.protocol,
+            "service": service.name or "rpc",
+        }
+        try:
+            for index, raw_export in enumerate(selected, 1):
+                export_path = (
+                    raw_export if raw_export.startswith("/") else "/" + raw_export
+                )
+                source = (
+                    f"[{host.address}]:{export_path}"
+                    if ":" in host.address
+                    else f"{host.address}:{export_path}"
+                )
+                mountpoint = temp_root / f"export-{index:02d}"
+                mountpoint.mkdir()
+                mounted = False
+                try:
+                    code, stdout, stderr, error = self._run_tool(
+                        [
+                            mount_bin,
+                            "-t",
+                            "nfs",
+                            "-o",
+                            _NFS_MOUNT_OPTIONS,
+                            source,
+                            str(mountpoint),
+                        ],
+                        timeout=tool_timeout,
+                    )
+                    if error or code != 0:
+                        detail = self._tool_error_detail(
+                            code, stdout, stderr, error
+                        )
+                        ctx.warn(f"NFS browse: mount {source} failed: {detail}")
+                        continue
+                    mounted = True
+
+                    code, stdout, stderr, error = self._run_tool(
+                        [
+                            find_bin,
+                            str(mountpoint),
+                            "-xdev",
+                            "-mindepth",
+                            "1",
+                            "-maxdepth",
+                            str(_NFS_FIND_MAX_DEPTH),
+                            "-printf",
+                            r"%y\t%s\t%P\n",
+                        ],
+                        timeout=tool_timeout,
+                    )
+                    if error or code != 0:
+                        detail = self._tool_error_detail(
+                            code, stdout, stderr, error
+                        )
+                        ctx.warn(
+                            f"NFS browse: listing {export_path} failed: {detail}"
+                        )
+                        continue
+
+                    raw_lines = stdout.splitlines()
+                    truncated = len(raw_lines) > _NFS_MAX_LIST_ENTRIES
+                    if truncated:
+                        raw_lines = raw_lines[:_NFS_MAX_LIST_ENTRIES]
+                        ctx.warn(
+                            f"NFS browse: listing {export_path} truncated at "
+                            f"{_NFS_MAX_LIST_ENTRIES} entries"
+                        )
+                    entries = parse_nfs_find_listing("\n".join(raw_lines))
+                    listing_text = "\n".join(
+                        [
+                            "# Racon NFS read-only export listing",
+                            f"# target: {host.address}",
+                            f"# export: {export_path}",
+                            f"# source: {source}",
+                            f"# mount options: {_NFS_MOUNT_OPTIONS}",
+                            f"# find max depth: {_NFS_FIND_MAX_DEPTH}",
+                            f"# max entries: {_NFS_MAX_LIST_ENTRIES}",
+                            f"# truncated: {'yes' if truncated else 'no'}",
+                            f"# entries: {len(entries)}",
+                            "TYPE  SIZE  PATH",
+                            *raw_lines,
+                        ]
+                    ) + "\n"
+                    artifact = ctx.save_artifact(
+                        f"nfs-browse-{index:02d}.txt", listing_text
+                    )
+
+                    downloaded: list[tuple[str, int, str]] = []
+                    if self._nfs_download:
+                        downloaded = self._download_nfs_files(
+                            ctx, mountpoint, index, entries
+                        )
+                    dirs = sum(1 for entry in entries if entry.kind == "d")
+                    files = sum(1 for entry in entries if entry.kind == "f")
+                    detail = (
+                        f"{export_path}: {dirs} directories, {files} files"
+                    )
+                    if downloaded:
+                        detail += f"; downloaded {len(downloaded)} files"
+                    preview = ", ".join(
+                        entry.path + ("/" if entry.kind == "d" else "")
+                        for entry in entries[:12]
+                    )
+                    if preview:
+                        detail += "; " + preview
+                    if truncated:
+                        detail += (
+                            f"; listing truncated at {_NFS_MAX_LIST_ENTRIES} entries"
+                        )
+                    noun = "entry" if len(entries) == 1 else "entries"
+                    findings.append(
+                        Finding(
+                            id=f"nfs-browse:{index}",
+                            title=(
+                                f"NFS export browsed read-only: {export_path} "
+                                f"({len(entries)} {noun})"
+                            ),
+                            category=Category.INFO,
+                            severity=Severity.INFO,
+                            confidence=Confidence.CONFIRMED,
+                            evidence=[
+                                Evidence(
+                                    source="nfs-browse",
+                                    excerpt=banner_excerpt(detail),
+                                    artifact=artifact,
+                                )
+                            ],
+                            next_steps=[
+                                "Review the read-only NFS file listing; retrieve only files within scope."
+                            ],
+                            **common,
+                        )
+                    )
+                    if downloaded:
+                        findings.append(
+                            Finding(
+                                id=f"nfs-download:{index}",
+                                title=(
+                                    f"NFS files downloaded from {export_path} "
+                                    f"({len(downloaded)})"
+                                ),
+                                category=Category.INFO,
+                                severity=Severity.INFO,
+                                confidence=Confidence.CONFIRMED,
+                                evidence=[
+                                    Evidence(
+                                        source="nfs-download",
+                                        excerpt=f"{path} ({size} bytes)",
+                                        artifact=artifact_path,
+                                    )
+                                    for path, size, artifact_path in downloaded
+                                ],
+                                next_steps=[
+                                    "Review downloaded NFS files locally and handle sensitive data according to the engagement scope."
+                                ],
+                                **common,
+                            )
+                        )
+                finally:
+                    cleaned = True
+                    if mounted:
+                        code, stdout, stderr, error = self._run_tool(
+                            [umount_bin, "-l", str(mountpoint)],
+                            timeout=tool_timeout,
+                        )
+                        if error or code != 0:
+                            detail = self._tool_error_detail(
+                                code, stdout, stderr, error
+                            )
+                            ctx.warn(
+                                f"NFS browse: could not unmount {export_path}: {detail}"
+                            )
+                            cleaned = False
+                    if cleaned:
+                        try:
+                            mountpoint.rmdir()
+                        except OSError:
+                            pass
+        finally:
+            try:
+                temp_root.rmdir()
+            except OSError:
+                pass
         return findings
+
+    def _download_nfs_files(
+        self,
+        ctx: CheckContext,
+        mountpoint: Path,
+        export_index: int,
+        entries: list[NfsEntry],
+    ) -> list[tuple[str, int, str]]:
+        downloaded: list[tuple[str, int, str]] = []
+        total = 0
+        for entry in entries:
+            if entry.kind != "f":
+                continue
+            if len(downloaded) >= _NFS_DOWNLOAD_MAX_FILES:
+                break
+            if entry.size > _NFS_DOWNLOAD_MAX_BYTES:
+                continue
+            if total + entry.size > _NFS_DOWNLOAD_MAX_TOTAL_BYTES:
+                continue
+            parts = PurePosixPath(entry.path).parts
+            if not parts or any(part in {"", ".", ".."} for part in parts):
+                continue
+            source = mountpoint.joinpath(*parts)
+            try:
+                with source.open("rb") as handle:
+                    data = handle.read(_NFS_DOWNLOAD_MAX_BYTES + 1)
+            except OSError as exc:
+                ctx.warn(f"NFS download: could not read {entry.path}: {exc}")
+                continue
+            if len(data) > _NFS_DOWNLOAD_MAX_BYTES:
+                ctx.warn(
+                    f"NFS download: skipped {entry.path} (larger than "
+                    f"{_NFS_DOWNLOAD_MAX_BYTES} bytes)"
+                )
+                continue
+            if total + len(data) > _NFS_DOWNLOAD_MAX_TOTAL_BYTES:
+                ctx.warn(
+                    f"NFS download: total size limit reached for export {export_index}"
+                )
+                break
+            destination = (
+                ctx.artifact_dir
+                / "nfs-downloads"
+                / f"export-{export_index:02d}"
+                / Path(*parts)
+            )
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+                artifact = destination.relative_to(ctx.run_dir).as_posix()
+            except (OSError, ValueError) as exc:
+                ctx.warn(
+                    f"NFS download: could not save {entry.path}: {exc}"
+                )
+                continue
+            total += len(data)
+            downloaded.append((entry.path, len(data), artifact))
+        return downloaded

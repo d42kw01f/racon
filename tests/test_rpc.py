@@ -1,4 +1,5 @@
 import subprocess
+import shutil
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -16,6 +17,7 @@ from racon.plugins.base import CheckContext
 from racon.plugins.rpc import (
     RpcPlugin,
     parse_nfs_exports,
+    parse_nfs_find_listing,
     parse_nfs_ls_volumes,
 )
 
@@ -238,3 +240,245 @@ def test_rpc_deep_missing_nmap_warns(monkeypatch, workdir: Path):
     assert findings == []
     assert len(ctx.warnings) == 1
     assert "nmap" in ctx.warnings[0]
+
+
+def install_fake_nfs_tools(monkeypatch, workdir: Path | None = None):
+    tools = {
+        "nmap": "/usr/bin/nmap",
+        "mount": "/usr/bin/mount",
+        "umount": "/usr/bin/umount",
+        "find": "/usr/bin/find",
+    }
+    monkeypatch.setattr(
+        "racon.plugins.rpc.shutil.which", lambda name: tools.get(name)
+    )
+    monkeypatch.setattr(
+        "racon.plugins.rpc.os.geteuid", lambda: 0, raising=False
+    )
+    if workdir is not None:
+        counter = iter(range(1, 100))
+
+        def fake_mkdtemp(prefix: str = "racon-nfs-") -> str:
+            path = workdir / f"{prefix}test-{next(counter)}"
+            path.mkdir()
+            return str(path)
+
+        monkeypatch.setattr(
+            "racon.plugins.rpc.tempfile.mkdtemp", fake_mkdtemp
+        )
+    return tools
+
+
+def test_rpc_deep_includes_dynamic_mountd_and_nlockmgr_ports(
+    monkeypatch, workdir: Path
+):
+    host = make_host(
+        [
+            Service(port=111, protocol="tcp", name="rpcbind"),
+            Service(port=2049, protocol="tcp", name="nfs"),
+            Service(port=33065, protocol="tcp", name="nlockmgr"),
+            Service(port=35835, protocol="tcp", name="mountd"),
+            Service(port=42329, protocol="tcp", name="mountd"),
+            Service(port=43307, protocol="tcp", name="mountd"),
+        ]
+    )
+    service = host.services[0]
+    ctx = make_ctx(host, service, workdir)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(
+            command, 0, stdout=nmap_xml(SCRIPTS).encode(), stderr=b""
+        )
+
+    monkeypatch.setattr(
+        "racon.plugins.rpc.shutil.which",
+        lambda name: "/usr/bin/nmap" if name == "nmap" else None,
+    )
+    RpcPlugin(deep=True, runner=fake_run, tool_timeout=5).run(
+        host, service, ctx
+    )
+    assert calls[0][3] == "111,2049,33065,35835,42329,43307"
+
+
+def test_nfs_find_listing_parser_rejects_unsafe_paths():
+    output = "\n".join(
+        [
+            "d\t4096\tdocs",
+            "f\t12\tdocs/notes.txt",
+            "l\t7\tlink",
+            "f\t0\t/etc/passwd",
+            "f\t1\t../escape",
+            "f\t1\t.",
+            "x\t1\tweird",
+            "badline",
+        ]
+    )
+    entries = parse_nfs_find_listing(output)
+    assert [(entry.kind, entry.size, entry.path) for entry in entries] == [
+        ("d", 4096, "docs"),
+        ("f", 12, "docs/notes.txt"),
+        ("l", 7, "link"),
+    ]
+
+
+def test_rpc_nfs_mount_browses_and_downloads_read_only(
+    monkeypatch, workdir: Path
+):
+    tools = install_fake_nfs_tools(monkeypatch, workdir)
+    host = make_host()
+    service = host.services[0]
+    ctx = make_ctx(host, service, workdir)
+    calls = []
+    xml = nmap_xml([("nfs-showmount", "/srv/share *\n")]).encode()
+
+    def fake_run(command, **kwargs):
+        calls.append(list(command))
+        program = command[0]
+        if program == tools["nmap"]:
+            return subprocess.CompletedProcess(command, 0, xml, b"")
+        if program == tools["mount"]:
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+        if program == tools["find"]:
+            mountpoint = Path(command[1])
+            (mountpoint / "docs").mkdir()
+            (mountpoint / "docs" / "notes.txt").write_text(
+                "needle\n", encoding="utf-8"
+            )
+            (mountpoint / "secret.txt").write_text(
+                "topsecret\n", encoding="utf-8"
+            )
+            listing = (
+                "d\t4096\tdocs\n"
+                "f\t7\tdocs/notes.txt\n"
+                "f\t10\tsecret.txt\n"
+            ).encode()
+            return subprocess.CompletedProcess(command, 0, listing, b"")
+        if program == tools["umount"]:
+            mountpoint = Path(command[-1])
+            if mountpoint.exists():
+                for child in mountpoint.iterdir():
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+        raise AssertionError(f"unexpected command: {command}")
+
+    findings = RpcPlugin(
+        deep=True,
+        nfs_mount=True,
+        nfs_download=True,
+        runner=fake_run,
+        tool_timeout=5,
+    ).run(host, service, ctx)
+    found = by_id(findings)
+    browse = found["nfs-browse:1"]
+    download = found["nfs-download:1"]
+    assert browse.title == "NFS export browsed read-only: /srv/share (3 entries)"
+    assert browse.severity is Severity.INFO
+    assert browse.evidence[0].artifact == "raw/127.0.0.1/tcp111/nfs-browse-01.txt"
+    assert "docs/notes.txt" in browse.evidence[0].excerpt
+    assert download.title == "NFS files downloaded from /srv/share (2)"
+    assert len(download.evidence) == 2
+    assert {evidence.artifact for evidence in download.evidence} == {
+        "raw/127.0.0.1/tcp111/nfs-downloads/export-01/docs/notes.txt",
+        "raw/127.0.0.1/tcp111/nfs-downloads/export-01/secret.txt",
+    }
+    assert ctx.warnings == []
+
+    mount_call = next(call for call in calls if call[0] == tools["mount"])
+    assert mount_call[1:5] == [
+        "-t",
+        "nfs",
+        "-o",
+        "ro,nolock,soft,timeo=30,retrans=2",
+    ]
+    assert mount_call[5] == "127.0.0.1:/srv/share"
+    mountpoint = Path(mount_call[6])
+    find_call = next(call for call in calls if call[0] == tools["find"])
+    assert find_call[1] == str(mountpoint)
+    assert find_call[find_call.index("-maxdepth") + 1] == "6"
+    assert calls.count([tools["umount"], "-l", str(mountpoint)]) == 1
+    assert not mountpoint.exists()
+    assert not mountpoint.parent.exists()
+
+    raw = workdir / "raw" / "127.0.0.1" / "tcp111"
+    listing_text = (raw / "nfs-browse-01.txt").read_text(encoding="utf-8")
+    assert "# export: /srv/share" in listing_text
+    assert "docs/notes.txt" in listing_text
+    assert (
+        raw / "nfs-downloads" / "export-01" / "docs" / "notes.txt"
+    ).read_text(encoding="utf-8") == "needle\n"
+
+
+def test_rpc_nfs_mount_requires_root(monkeypatch, workdir: Path):
+    install_fake_nfs_tools(monkeypatch, workdir)
+    monkeypatch.setattr(
+        "racon.plugins.rpc.os.geteuid", lambda: 1000, raising=False
+    )
+    host = make_host()
+    service = host.services[0]
+    ctx = make_ctx(host, service, workdir)
+    calls = []
+    xml = nmap_xml([("nfs-showmount", "/srv/share *\n")]).encode()
+
+    def fake_run(command, **kwargs):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(command, 0, xml, b"")
+
+    findings = RpcPlugin(
+        deep=True, nfs_mount=True, runner=fake_run, tool_timeout=5
+    ).run(host, service, ctx)
+    assert all(not finding.id.startswith("nfs-browse") for finding in findings)
+    assert len(calls) == 1
+    assert any("requires root" in warning for warning in ctx.warnings)
+
+
+def test_rpc_nfs_mount_missing_tools_and_failed_mount(
+    monkeypatch, workdir: Path
+):
+    tools = install_fake_nfs_tools(monkeypatch, workdir)
+    monkeypatch.setattr(
+        "racon.plugins.rpc.shutil.which",
+        lambda name: tools.get(name)
+        if name in {"nmap", "mount", "umount"}
+        else None,
+    )
+    host = make_host()
+    service = host.services[0]
+    ctx = make_ctx(host, service, workdir)
+    xml = nmap_xml([("nfs-showmount", "/srv/share *\n")]).encode()
+
+    def fake_run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, xml, b"")
+
+    RpcPlugin(
+        deep=True, nfs_mount=True, runner=fake_run, tool_timeout=5
+    ).run(host, service, ctx)
+    assert any(
+        "missing find" in warning for warning in ctx.warnings
+    )
+
+    install_fake_nfs_tools(monkeypatch, workdir)
+    ctx2 = make_ctx(host, service, workdir)
+    mount_calls = []
+
+    def failing_mount(command, **kwargs):
+        mount_calls.append(list(command))
+        if command[0] == tools["mount"]:
+            return subprocess.CompletedProcess(
+                command, 32, b"", b"mount.nfs: access denied"
+            )
+        return subprocess.CompletedProcess(command, 0, xml, b"")
+
+    findings = RpcPlugin(
+        deep=True, nfs_mount=True, runner=failing_mount, tool_timeout=5
+    ).run(host, service, ctx2)
+    assert mount_calls[-1][0] == tools["mount"]
+    mountpoint = Path(mount_calls[-1][-1])
+    assert all(not finding.id.startswith("nfs-browse") for finding in findings)
+    assert any("access denied" in warning for warning in ctx2.warnings)
+    assert not mountpoint.exists()
+    assert not mountpoint.parent.exists()

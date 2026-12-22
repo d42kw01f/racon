@@ -373,6 +373,26 @@ def scan(
             ),
         ),
     ] = None,
+    nfs_mount: Annotated[
+        bool,
+        typer.Option(
+            "--nfs-mount",
+            help=(
+                "With --deep, mount discovered NFS exports read-only and list "
+                "their files (requires root; safety limits apply)."
+            ),
+        ),
+    ] = False,
+    nfs_download: Annotated[
+        bool,
+        typer.Option(
+            "--nfs-download",
+            help=(
+                "With --nfs-mount, also download readable regular files from "
+                "the read-only NFS mounts (size/count limits apply)."
+            ),
+        ),
+    ] = False,
     version: Annotated[
         bool,
         typer.Option(
@@ -463,6 +483,12 @@ def scan(
                 err=True,
             )
             raise typer.Exit(code=2)
+    if nfs_mount and not deep:
+        typer.echo("Error: --nfs-mount is only used with --deep.", err=True)
+        raise typer.Exit(code=2)
+    if nfs_download and not nfs_mount:
+        typer.echo("Error: --nfs-download requires --nfs-mount.", err=True)
+        raise typer.Exit(code=2)
     smb_user = (smb_user or "").strip() or None
     smb_domain = (smb_domain or "").strip() or None
     if smb_user is None and (smb_password is not None or smb_domain is not None):
@@ -604,6 +630,8 @@ def scan(
             str(snmp_communities) if snmp_communities is not None else None
         ),
         rpc_deep=deep,
+        rpc_mount=nfs_mount,
+        rpc_download=nfs_download,
         smb_username=smb_user,
         smb_password=smb_password,
         smb_domain=smb_domain,

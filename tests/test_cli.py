@@ -44,6 +44,8 @@ def test_help_flag():
     assert "--snmp-community" in result.output
     assert "--snmp-communities" in result.output
     assert "--plain" in result.output
+    assert "--nfs-mount" in result.output
+    assert "--nfs-download" in result.output
 
 
 def test_loopback_scan_writes_outputs(workdir: Path):
@@ -771,3 +773,56 @@ def test_deep_accepts_snmp_options(workdir: Path):
     )
     assert result.exit_code == 0, result.output
     assert (out / "report.md").exists()
+
+
+def test_nfs_mount_requires_deep(workdir: Path):
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+            "--nfs-mount",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "--nfs-mount is only used with --deep" in result.output
+
+
+def test_nfs_download_requires_nfs_mount(workdir: Path):
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+            "--deep",
+            "--nfs-download",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "--nfs-download requires --nfs-mount" in result.output
+
+
+def test_deep_nfs_flags_reach_plugins(workdir: Path, monkeypatch):
+    captured = {}
+
+    def fake_default_plugins(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr("racon.cli.default_plugins", fake_default_plugins)
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+            "--deep",
+            "--nfs-mount",
+            "--nfs-download",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["rpc_mount"] is True
+    assert captured["rpc_download"] is True

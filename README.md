@@ -30,7 +30,7 @@ Racon reads an Nmap XML scan, automatically enumerates the open services it find
 | **SSH** (22) | Banner/version parsing; NSE reuse: algorithms, host keys, authentication methods, SSHv1 | Runs SSH NSE scripts; `ssh-audit`; `ssh-keyscan` host keys with SHA256 fingerprints |
 | **SMTP** (25, 465, 587) | Native banner + `EHLO` capability/AUTH parsing (implicit TLS on 465); NSE reuse: commands, enumerated users, NTLM info, open relay, `smtp-vuln-*` VULNERABLE results | Runs `smtp-commands`, `smtp-enum-users`, `smtp-ntlm-info`, `smtp-open-relay` via Nmap; MX/SPF/DMARC lookups for `--smtp-domain` |
 | **SNMP** (161/UDP) | NSE reuse: `snmp-brute` communities, `snmp-info`, `snmp-sysdescr`, interfaces, netstat, processes, Windows system/users/shares/services/software | Runs `snmp-brute` for community discovery, then enumerates with Nmap SNMP scripts using the first valid community (or `--snmp-community`) |
-| **NFS / rpcbind** (111, 2049) | NSE reuse: `rpcinfo`, `nfs-showmount` exports, `nfs-ls` file listings, `nfs-statfs` | Runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap; flags world-accessible and writable exports |
+| **NFS / rpcbind** (111, 2049) | NSE reuse: `rpcinfo`, `nfs-showmount` exports, `nfs-ls` file listings, `nfs-statfs` | Runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap; flags world-accessible and writable exports. Optional `--nfs-mount` (root) mounts exports read-only and lists files; `--nfs-download` retrieves readable files |
 
 **HTTP/HTTPS is intentionally not covered** — use manual tools for web. Other services and AD-specific enumeration (LDAP, Kerberos, AD CS) are not implemented yet. Racon only works on ports present in the input XML; it does not discover hosts or scan ports itself (except the optional single-target FTP probe described below).
 
@@ -49,7 +49,7 @@ Optional tools for `--deep` (missing tools are reported as warnings and skipped)
 | SSH | `nmap`, `ssh-audit`, `ssh-keyscan` (from `openssh-client`) |
 | SMTP | `nmap` (SMTP NSE scripts) |
 | SNMP | `nmap` (SNMP NSE scripts; `snmp-brute` may need root / raw-packet privileges) |
-| NFS / rpcbind | `nmap` (RPC/NFS NSE scripts) |
+| NFS / rpcbind | `nmap` (RPC/NFS NSE scripts); `mount`, `umount`, `find` (only for `--nfs-mount`) |
 
 On Kali these are available from apt. Install the ones you need, for example:
 
@@ -150,10 +150,14 @@ racon scan.xml --smtp-domain lab.test           # EHLO domain + deep MX/SPF/DMAR
 racon scan.xml --deep --smtp-users users.txt    # userdb for Nmap smtp-enum-users
 racon scan.xml --deep --snmp-community public   # skip community discovery
 racon scan.xml --deep --snmp-communities communities.txt
+sudo racon scan.xml --deep --nfs-mount         # read-only mount + list NFS exports
+sudo racon scan.xml --deep --nfs-mount --nfs-download  # also download readable files
 racon scan.xml --timeout 3 --workers 4 --output results/my-box
 ```
 
 Run `racon --help` for the complete option list.
+
+`--nfs-mount` needs root. If `racon` is installed in a user-local path (for example with pipx), run it as `sudo "$(command -v racon)" scan.xml --deep --nfs-mount`.
 
 ### Main options
 
@@ -178,6 +182,8 @@ Run `racon --help` for the complete option list.
 | `--smtp-users FILE` | Username list (one per line) passed to Nmap `smtp-enum-users` as `userdb`; only valid with `--deep`. |
 | `--snmp-community TEXT` | Community string to use directly for SNMP deep enumeration (skips `snmp-brute`); only valid with `--deep`. |
 | `--snmp-communities FILE` | Community-string wordlist passed to Nmap `snmp-brute` as `snmp-brute.communitiesdb`; only valid with `--deep` and not combinable with `--snmp-community`. |
+| `--nfs-mount` | With `--deep`, mount exports discovered by `nfs-showmount`/`nfs-ls` **read-only** and list their files (requires root; limits below). |
+| `--nfs-download` | With `--nfs-mount`, also download readable regular files from the read-only mount into `raw/.../nfs-downloads/`. |
 | `--nmap-ftp TARGET` | Run `nmap -Pn -sV -p 21 -oX - TARGET` first, then analyze. Single IP/hostname only. |
 | `--nmap-timeout SECONDS` | Timeout for the live FTP probe (default 120). |
 
@@ -190,7 +196,7 @@ Run `racon --help` for the complete option list.
 - **SSH:** runs `ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1` via Nmap; `ssh-audit` for weak/legacy algorithms; `ssh-keyscan` for host keys (SHA256 fingerprints computed locally).
 - **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `--smtp-domain`, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `--smtp-users`, passes `userdb=…` to `smtp-enum-users`.
 - **SNMP:** runs `snmp-brute` over UDP (Nmap's bundled community list by default, or `--snmp-communities FILE`) to find valid community strings. If one is found — or if `--snmp-community` is supplied — runs `snmp-info,snmp-sysdescr,snmp-interfaces,snmp-netstat,snmp-processes,snmp-win32-system,snmp-win32-users,snmp-win32-shares,snmp-win32-services,snmp-win32-software` with `creds.snmp=<community>,snmp.version=v2c`.
-- **NFS / rpcbind:** once per host (primary RPC service preferred), runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap against ports 111, 2049 and any other matched RPC ports.
+- **NFS / rpcbind:** once per host (primary RPC service preferred), runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap against ports 111, 2049 and any other matched RPC ports (including dynamic `mountd`/`nlockmgr` ports). With `--nfs-mount` (root), mounts the discovered exports read-only and lists their files; see NFS notes.
 - **DNS:** checks are already active in the default run; `--deep` only adds a warning when no domain is known for record/AXFR checks.
 
 Deep tools run anonymously unless credentials are supplied. For SMB:
@@ -270,7 +276,21 @@ With `--deep`, Racon runs once per host:
 nmap -Pn -p 111,2049[,other matched RPC ports] --script rpcinfo,nfs-showmount,nfs-ls,nfs-statfs -oX - HOST
 ```
 
-Raw XML is saved as `rpc-nse.xml`; per-script output is `rpcinfo-nse.txt`, `nfs-showmount-nse.txt`, `nfs-ls-nse.txt` and `nfs-statfs-nse.txt`. `nfs-ls` lists exported file metadata; Racon does not mount the share or download file contents. Export options such as `ro`/`rw` and `no_root_squash` are not shown by `nfs-showmount`, so writable is inferred only from `nfs-ls` access flags. The `showmount` and `rpcinfo` binaries are not wrapped separately; the Nmap NSE equivalents are used. MSRPC (Windows RPC on 135/593) is not part of this plugin.
+Raw XML is saved as `rpc-nse.xml`; per-script output is `rpcinfo-nse.txt`, `nfs-showmount-nse.txt`, `nfs-ls-nse.txt` and `nfs-statfs-nse.txt`. By default Racon does not mount shares or download contents. Export options such as `ro`/`rw` and `no_root_squash` are not shown by `nfs-showmount`, so writable is inferred only from `nfs-ls` access flags. The `showmount` and `rpcinfo` binaries are not wrapped separately; the Nmap NSE equivalents are used. MSRPC (Windows RPC on 135/593) is not part of this plugin.
+
+#### Read-only NFS export browsing (`--nfs-mount`)
+
+Add `--nfs-mount` to `--deep` (and run as root). Racon takes export paths discovered by `nfs-showmount` (falling back to `nfs-ls` volumes), mounts up to 8 exports one at a time with:
+
+```text
+mount -t nfs -o ro,nolock,soft,timeo=30,retrans=2 HOST:/export TEMPDIR
+```
+
+It lists up to 6 levels and 1000 entries per export with `find` (not following symlinks), saves the listing as `nfs-browse-01.txt` (numbers follow the export order) and creates an info finding `nfs-browse:N`. Each successful mount is unmounted with `umount -l` afterwards (a failed unmount is recorded as a warning). Racon mounts **read-only**, never writes to the export, and only removes unmounted temporary directories.
+
+Add `--nfs-download` to also copy readable regular files from the read-only mount. Limits: **20 files per export**, **2 MiB per file** and **20 MiB total per export**. Files land under `raw/<host>/<proto><port>/nfs-downloads/export-NN/...` and appear as evidence on an info finding `nfs-download:N`. Directories and symlinks are not downloaded; listing paths are filtered so they cannot escape the export.
+
+`--nfs-mount` requires `--deep`; `--nfs-download` requires `--nfs-mount`. If Racon is not running as root, or `mount`/`umount`/`find` is missing, the browse step records a warning and skips. A failed mount, failed listing or failed unmount is a warning; the scan continues. Listings are truncated to the entry limit, and listing or download failures never abort other checks.
 
 ### Interactive SMB client (`racon-smb`)
 
@@ -320,6 +340,8 @@ results/<scan-name>/
             ├── enum4linux.txt          # enum4linux output (--deep)
             ├── ssh-banner.txt          # SSH banner
             ├── ssh-audit.txt           # ssh-audit output (--deep)
+            ├── nfs-browse-01.txt       # read-only NFS export listing (--nfs-mount)
+            ├── nfs-downloads/          # downloaded NFS files (--nfs-download)
             └── ...                     # per-service raw evidence
 ```
 

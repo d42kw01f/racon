@@ -24,6 +24,8 @@ def default_plugins(
     snmp_community: str | None = None,
     snmp_communities: str | None = None,
     rpc_deep: bool = False,
+    rpc_mount: bool = False,
+    rpc_download: bool = False,
 ) -> list[ServicePlugin]:
     """Return the service plugins shipped with this version.
 
@@ -57,7 +59,11 @@ def default_plugins(
             community=snmp_community,
             communities=snmp_communities,
         ),
-        RpcPlugin(deep=rpc_deep),
+        RpcPlugin(
+            deep=rpc_deep,
+            nfs_mount=rpc_mount,
+            nfs_download=rpc_download,
+        ),
     ]
 
 
