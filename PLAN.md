@@ -1,6 +1,6 @@
 # Racon CLI simplification plan
 
-**Status:** proposed; no code changes yet.
+**Status:** implemented in v0.17.0.
 
 ## Why
 
@@ -95,13 +95,12 @@ After parsing the XML, Racon knows which services are present.
   for a transition period or are removed only after the new path is documented
   and tested.
 
-## Decisions to confirm before phase 1
+## Decisions applied in v0.17.0
 
-1. Keep `--deep` as the one deep-check switch, with interactive mode offering
-   it when it was not passed? **Recommended: yes.**
-2. Keep old per-service flags as deprecated hidden aliases for one release, or
-   cut them immediately? **Recommended: aliases for one release.**
-3. Move `--nmap-ftp` to `racon ftp-probe TARGET` as a separate command?
-   **Recommended: yes.**
-4. Prefer whole-command sudo re-exec for v1 (simplest, reliable) and narrow to
-   individual privileged helpers later? **Recommended: yes.**
+1. `--deep` remains the one deep-check switch; interactive mode offers it when
+   it was not passed.
+2. Old per-service flags remain accepted as hidden deprecated aliases for this
+   release.
+3. The live FTP probe is the separate `racon ftp-probe TARGET` command.
+4. Sudo uses a whole-command re-exec for v1 (with a private config snapshot);
+   narrowing to individual privileged helpers is future work.

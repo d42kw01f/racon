@@ -3,13 +3,18 @@ from pathlib import Path
 
 from rich.console import Console
 
+from racon.capabilities import capability_by_key
 from racon.engine import JobInfo, ProgressEvent
 from racon.models import Address, Host, Scan, Service
+from racon.options import NfsOptions, ScanRequest
 from racon.terminal import (
     OptionalInputs,
     ScanDashboard,
+    choose_privilege_action,
+    collect_active_capabilities,
     collect_optional_inputs,
     features_in_scan,
+    offer_deep_profile,
     print_completion,
 )
 from test_reports import FIXED_TIME, sample_result
@@ -230,3 +235,102 @@ def test_print_completion_contains_report_links_and_top_findings(workdir: Path):
     assert "findings.json" in text
     assert "file://" in text
     assert "Ctrl+click" in text
+
+
+def make_nfs_scan() -> Scan:
+    return Scan(
+        hosts=[
+            Host(
+                addresses=[Address("10.0.0.5", "ipv4")],
+                services=[
+                    Service(port=111, protocol="tcp", name="rpcbind"),
+                    Service(port=2049, protocol="tcp", name="nfs"),
+                ],
+            )
+        ]
+    )
+
+
+def test_offer_deep_profile_only_prompts_when_useful():
+    console, buffer = console_buffer()
+    scan = make_scan()
+    called = []
+    assert (
+        offer_deep_profile(
+            scan,
+            console,
+            deep=False,
+            confirm=lambda question: called.append(question) or True,
+        )
+        is True
+    )
+    assert len(called) == 1
+    assert "Enable deep checks" in called[0]
+
+    assert offer_deep_profile(
+        scan, console, deep=True, confirm=lambda _q: False
+    ) is True
+    assert offer_deep_profile(
+        make_scan(with_services=False),
+        console,
+        deep=False,
+        confirm=lambda _q: True,
+    ) is False
+    assert "Deep checks available for SMB" in buffer.getvalue()
+
+
+def test_collect_active_capabilities_offers_nfs_mount_then_download():
+    console, _buffer = console_buffer()
+    request = ScanRequest(deep=True)
+    prompts = []
+    collect_active_capabilities(
+        make_nfs_scan(),
+        request,
+        console,
+        confirm=lambda question: prompts.append(question) or True,
+    )
+    assert request.nfs.mount is True
+    assert request.nfs.download is True
+    assert len(prompts) == 2
+    assert "Browse NFS" in prompts[0]
+    assert "Download readable NFS files" in prompts[1]
+
+    skipped = ScanRequest(deep=True)
+    prompts = []
+    collect_active_capabilities(
+        make_nfs_scan(),
+        skipped,
+        console,
+        confirm=lambda question: prompts.append(question) or False,
+    )
+    assert skipped.nfs == NfsOptions()
+    assert len(prompts) == 1
+
+    mounted = ScanRequest(deep=True, nfs=NfsOptions(mount=True))
+    prompts = []
+    collect_active_capabilities(
+        make_nfs_scan(),
+        mounted,
+        console,
+        confirm=lambda question: prompts.append(question) or False,
+    )
+    assert len(prompts) == 1
+    assert "Download readable NFS files" in prompts[0]
+
+
+def test_choose_privilege_action_choices():
+    console, buffer = console_buffer()
+    caps = [capability_by_key("nfs.mount")]
+    for choice, expected in (
+        ("r", "rerun"),
+        ("s", "skip"),
+        ("c", "cancel"),
+    ):
+        assert (
+            choose_privilege_action(
+                caps, console, ask=lambda _q, answer=choice: answer
+            )
+            == expected
+        )
+    assert "Root privileges needed" in buffer.getvalue()
+    assert "NFS read-only export browsing" in buffer.getvalue()

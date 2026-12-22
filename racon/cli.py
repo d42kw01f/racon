@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +23,14 @@ from .auth import (
     AuthTier,
     load_wordlist,
 )
+from .capabilities import (
+    capability_by_key,
+    capability_enabled,
+    capabilities_requiring_root,
+    features_in_scan,
+    selected_capabilities,
+    set_capability_enabled,
+)
 from .engine import DEFAULT_TIMEOUT, DEFAULT_WORKERS, run_scan
 from .models import RunResult, Scan, Severity
 from .nmap import NmapParseError, parse_nmap_xml
@@ -28,12 +40,16 @@ from .nmap_probe import (
     probe_ftp_target,
     validate_target,
 )
+from .options import ConfigError, ScanRequest, apply_config, dump_config
 from .plugins import default_plugins
 from .report import write_reports
 from .terminal import (
     OptionalInputs,
     ScanDashboard,
+    choose_privilege_action,
+    collect_active_capabilities,
     collect_optional_inputs,
+    offer_deep_profile,
     print_completion,
 )
 
@@ -182,12 +198,430 @@ def _print_summary(
     typer.echo(f"Raw artifacts: {Path(md_path).parent / 'raw'}")
 
 
+def _from_cli(ctx: typer.Context, name: str) -> bool:
+    """Whether a parameter was supplied explicitly on the command line."""
+    try:
+        source = ctx.get_parameter_source(name)
+    except Exception:
+        return False
+    return getattr(source, "name", None) == "COMMANDLINE"
+
+
+def _new_request(ctx: typer.Context, config: Path | None) -> ScanRequest:
+    request = ScanRequest()
+    if config is not None:
+        try:
+            apply_config(request, config)
+        except ConfigError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=2)
+    return request
+
+
+def _validate_request(request: ScanRequest) -> AuthConfig:
+    """Validate and normalize a request; return its FTP auth configuration."""
+    if request.timeout <= 0:
+        typer.echo("Error: --timeout must be greater than 0.", err=True)
+        raise typer.Exit(code=2)
+    if request.workers < 1:
+        typer.echo("Error: --workers must be at least 1.", err=True)
+        raise typer.Exit(code=2)
+    if request.nmap_timeout <= 0:
+        typer.echo("Error: --nmap-timeout must be greater than 0.", err=True)
+        raise typer.Exit(code=2)
+    if request.scan_file is None and request.nmap_ftp is None:
+        typer.echo("Error: provide SCAN_XML or --nmap-ftp TARGET.", err=True)
+        raise typer.Exit(code=2)
+    if request.scan_file is not None and request.nmap_ftp is not None:
+        typer.echo(
+            "Error: pass either SCAN_XML or --nmap-ftp TARGET, not both.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if not request.ftp.dir_enum and request.ftp.dir_wordlist is not None:
+        typer.echo(
+            "Error: --ftp-dir-wordlist cannot be combined with --no-ftp-dir-enum.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if request.dns.domain is not None:
+        domain = request.dns.domain.strip().rstrip(".").lower()
+        if not domain or re.fullmatch(r"[a-z0-9_.-]+", domain) is None:
+            typer.echo(
+                "Error: DNS domain must be a domain name such as example.local.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        request.dns.domain = domain
+    if request.smtp.domain is not None:
+        domain = request.smtp.domain.strip().rstrip(".").lower()
+        if not domain or re.fullmatch(r"[a-z0-9_.-]+", domain) is None:
+            typer.echo(
+                "Error: SMTP domain must be a domain name such as example.local.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        request.smtp.domain = domain
+    if request.smtp.users is not None:
+        if not request.deep:
+            typer.echo("Error: --smtp-users is only used with --deep.", err=True)
+            raise typer.Exit(code=2)
+        if not request.smtp.users.is_file():
+            typer.echo(
+                f"Error: cannot read SMTP username list: {request.smtp.users}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+    request.snmp.community = (request.snmp.community or "").strip() or None
+    if request.snmp.community is not None and not request.deep:
+        typer.echo(
+            "Error: --snmp-community is only used with --deep.", err=True
+        )
+        raise typer.Exit(code=2)
+    if request.snmp.communities is not None:
+        if request.snmp.community is not None:
+            typer.echo(
+                "Error: --snmp-community and --snmp-communities cannot be combined.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if not request.deep:
+            typer.echo(
+                "Error: --snmp-communities is only used with --deep.", err=True
+            )
+            raise typer.Exit(code=2)
+        if not request.snmp.communities.is_file():
+            typer.echo(
+                "Error: cannot read SNMP community list: "
+                f"{request.snmp.communities}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+    if request.nfs.mount and not request.deep:
+        typer.echo("Error: --nfs-mount is only used with --deep.", err=True)
+        raise typer.Exit(code=2)
+    if request.nfs.download and not request.nfs.mount:
+        typer.echo("Error: --nfs-download requires --nfs-mount.", err=True)
+        raise typer.Exit(code=2)
+
+    request.smb.username = (request.smb.username or "").strip() or None
+    request.smb.domain = (request.smb.domain or "").strip() or None
+    if request.smb.username is None and (
+        request.smb.password is not None or request.smb.domain is not None
+    ):
+        typer.echo(
+            "Error: --smb-password and --smb-domain require --smb-user.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if request.smb.username is not None and not request.deep:
+        typer.echo(
+            "Error: --smb-user/--smb-password/--smb-domain are only used with --deep.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    request.ssh.username = (request.ssh.username or "").strip() or None
+    if request.ssh.username is not None and not request.deep:
+        typer.echo("Error: --ssh-user is only used with --deep.", err=True)
+        raise typer.Exit(code=2)
+
+    auth_value = request.ftp.auth
+    if auth_value is None:
+        ftp_deep = request.deep and "deep.ftp" not in request.disabled_capabilities
+        auth_value = "defaults" if ftp_deep else "anon"
+    try:
+        return _build_auth_config(
+            auth_value,
+            request.ftp.users,
+            request.ftp.passwords,
+            request.ftp.max_attempts,
+            request.ftp.attempt_delay,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+
+
+def _apply_optional_answers(
+    request: ScanRequest, answers: OptionalInputs
+) -> None:
+    request.smb.username = answers.smb_user
+    request.smb.password = answers.smb_password
+    request.smb.domain = answers.smb_domain
+    request.dns.domain = answers.dns_domain
+    request.ssh.username = answers.ssh_user
+    request.smtp.domain = answers.smtp_domain
+    request.snmp.community = answers.snmp_community
+    request.snmp.communities = (
+        Path(answers.snmp_communities) if answers.snmp_communities else None
+    )
+
+
+def _running_as_root() -> bool:
+    geteuid = getattr(os, "geteuid", None)
+    return bool(geteuid is not None and geteuid() == 0)
+
+
+def _reexec_with_sudo(request: ScanRequest) -> int:
+    """Re-run the resolved scan through sudo using a private config snapshot."""
+    sudo = shutil.which("sudo")
+    if sudo is None:
+        typer.echo("Error: sudo not found; cannot re-run with root privileges.", err=True)
+        return 1
+    if request.scan_file is None:
+        typer.echo(
+            "Error: re-running with sudo is only supported for XML scans.",
+            err=True,
+        )
+        return 1
+    fd, snapshot = tempfile.mkstemp(prefix="racon-sudo-", suffix=".toml")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(dump_config(request))
+        try:
+            os.chmod(snapshot, 0o600)
+        except OSError:
+            pass
+        typer.echo("Re-running Racon with sudo...")
+        env = os.environ.copy()
+        env["RACON_NO_PROMPT"] = "1"
+        command = [
+            sudo,
+            "--preserve-env=RACON_NO_PROMPT",
+            "--",
+            sys.executable,
+            "-m",
+            "racon",
+            str(request.scan_file),
+            "--config",
+            snapshot,
+        ]
+        try:
+            completed = subprocess.run(command, env=env, check=False)
+        except OSError as exc:
+            typer.echo(f"Error: could not run sudo: {exc}", err=True)
+            return 1
+        return int(completed.returncode)
+    finally:
+        try:
+            os.unlink(snapshot)
+        except OSError:
+            pass
+
+
+def _run_request(request: ScanRequest, *, plain: bool) -> None:
+    _validate_request(request)
+
+    input_label: str
+    if request.nmap_ftp is not None:
+        try:
+            target = validate_target(request.nmap_ftp)
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=2)
+        output_dir = (
+            request.output
+            if request.output is not None
+            else _default_target_output_dir(target)
+        )
+        request.output = output_dir
+        try:
+            probe = probe_ftp_target(
+                target, output_dir, timeout=request.nmap_timeout
+            )
+        except (NmapProbeError, OSError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
+        parsed = probe.scan
+        input_label = f"{target} (live nmap FTP probe)"
+    else:
+        assert request.scan_file is not None
+        try:
+            parsed = parse_nmap_xml(request.scan_file)
+        except NmapParseError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
+        except OSError as exc:
+            typer.echo(
+                f"Error: cannot read {request.scan_file}: {exc}", err=True
+            )
+            raise typer.Exit(code=1)
+        output_dir = (
+            request.output
+            if request.output is not None
+            else _default_output_dir(request.scan_file)
+        )
+        request.output = output_dir
+        input_label = str(request.scan_file)
+
+    terminal_ui = not plain and _interactive_terminal()
+    ask_enabled = terminal_ui and not os.environ.get("RACON_NO_PROMPT")
+    console = None
+    if terminal_ui:
+        from rich.console import Console
+
+        console = Console()
+    if ask_enabled and console is not None:
+        if not request.deep and offer_deep_profile(
+            parsed, console, deep=request.deep
+        ):
+            request.deep = True
+        answers = collect_optional_inputs(
+            parsed,
+            console,
+            deep=request.deep,
+            current=OptionalInputs(
+                smb_user=request.smb.username,
+                smb_password=request.smb.password,
+                smb_domain=request.smb.domain,
+                dns_domain=request.dns.domain,
+                ssh_user=request.ssh.username,
+                smtp_domain=request.smtp.domain,
+                snmp_community=request.snmp.community,
+                snmp_communities=(
+                    str(request.snmp.communities)
+                    if request.snmp.communities is not None
+                    else None
+                ),
+            ),
+        )
+        _apply_optional_answers(request, answers)
+        if request.deep:
+            collect_active_capabilities(parsed, request, console)
+
+    auth_config = _validate_request(request)
+
+    root_caps = capabilities_requiring_root(request, parsed)
+    if root_caps and not _running_as_root():
+        if ask_enabled and console is not None:
+            action = choose_privilege_action(root_caps, console)
+            if action == "rerun":
+                raise typer.Exit(code=_reexec_with_sudo(request))
+            if action == "cancel":
+                console.print("[yellow]Cancelled.[/]")
+                raise typer.Exit(code=130)
+            for capability in root_caps:
+                set_capability_enabled(request, capability.key, False)
+            console.print("[dim]Skipped root-required checks.[/]")
+        else:
+            names = ", ".join(capability.title for capability in root_caps)
+            typer.echo(
+                f"Warning: root privileges required for {names}; skipping.",
+                err=True,
+            )
+            for capability in root_caps:
+                set_capability_enabled(request, capability.key, False)
+
+    dir_wordlist: tuple[str, ...] | None = None
+    if request.ftp.dir_wordlist is not None:
+        try:
+            dir_wordlist = load_wordlist(request.ftp.dir_wordlist)
+        except (OSError, ValueError) as exc:
+            typer.echo(
+                f"Error: cannot load FTP directory wordlist: {exc}", err=True
+            )
+            raise typer.Exit(code=2)
+
+    def cap_enabled(key: str) -> bool:
+        return capability_enabled(request, capability_by_key(key))
+
+    plugin_list = default_plugins(
+        ftp_dir_wordlist=dir_wordlist,
+        ftp_dir_enum=request.ftp.dir_enum,
+        smb_deep=cap_enabled("deep.smb"),
+        dns_domain=request.dns.domain,
+        dns_deep=cap_enabled("deep.dns"),
+        ssh_deep=cap_enabled("deep.ssh"),
+        ssh_user=request.ssh.username,
+        smtp_deep=cap_enabled("deep.smtp"),
+        smtp_domain=request.smtp.domain,
+        smtp_users=(
+            str(request.smtp.users) if request.smtp.users is not None else None
+        ),
+        snmp_deep=cap_enabled("deep.snmp"),
+        snmp_community=request.snmp.community,
+        snmp_communities=(
+            str(request.snmp.communities)
+            if request.snmp.communities is not None
+            else None
+        ),
+        rpc_deep=cap_enabled("deep.nfs"),
+        rpc_mount=cap_enabled("nfs.mount"),
+        rpc_download=cap_enabled("nfs.download"),
+        smb_username=request.smb.username,
+        smb_password=request.smb.password,
+        smb_domain=request.smb.domain,
+    )
+
+    mode_label = (
+        f"{'deep' if request.deep else 'standard'} · "
+        f"{request.workers} worker{'s' if request.workers != 1 else ''} · "
+        f"auth {auth_config.tier.value}"
+    )
+    scan_started = time.monotonic()
+    try:
+        if terminal_ui and console is not None:
+            dashboard = ScanDashboard(
+                input_label=input_label,
+                scan=parsed,
+                version=__version__,
+                mode_label=mode_label,
+                console=console,
+            )
+            try:
+                with dashboard:
+                    result = run_scan(
+                        parsed,
+                        output_dir,
+                        timeout=request.timeout,
+                        workers=request.workers,
+                        plugins=plugin_list,
+                        auth=auth_config,
+                        on_event=dashboard.handle,
+                    )
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Scan cancelled.[/]")
+                raise typer.Exit(code=130)
+        else:
+            result = run_scan(
+                parsed,
+                output_dir,
+                timeout=request.timeout,
+                workers=request.workers,
+                plugins=plugin_list,
+                auth=auth_config,
+            )
+        scan_elapsed = time.monotonic() - scan_started
+        json_path, md_path, html_path = write_reports(
+            result, output_dir, generated_at=datetime.now(timezone.utc)
+        )
+    except OSError as exc:
+        typer.echo(f"Error: cannot write results to {output_dir}: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if terminal_ui and console is not None:
+        print_completion(
+            result,
+            input_label=input_label,
+            json_path=json_path,
+            md_path=md_path,
+            html_path=html_path,
+            elapsed=scan_elapsed,
+            console=console,
+        )
+    else:
+        _print_summary(
+            result, input_label, json_path, md_path, html_path, auth_config
+        )
+
+
 @app.command()
 def scan(
+    ctx: typer.Context,
     scan_file: Annotated[
         Optional[Path],
         typer.Argument(
-            help="Nmap XML scan file (created with nmap -oX). Omit when using --nmap-ftp.",
+            help="Nmap XML scan file (created with nmap -oX).",
             exists=True,
             dir_okay=False,
             readable=True,
@@ -230,10 +664,24 @@ def scan(
             ),
         ),
     ] = False,
+    config: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--config",
+            help=(
+                "Load a TOML scan profile. CLI options override profile "
+                "values; interactive prompts fill remaining choices."
+            ),
+            exists=True,
+            dir_okay=False,
+            readable=True,
+        ),
+    ] = None,
     smb_user: Annotated[
         Optional[str],
         typer.Option(
             "--smb-user",
+            hidden=True,
             help="SMB username for --deep SMB tool runs (with --deep).",
         ),
     ] = None,
@@ -241,6 +689,7 @@ def scan(
         Optional[str],
         typer.Option(
             "--smb-password",
+            hidden=True,
             help="SMB password for --deep SMB tool runs (requires --smb-user).",
         ),
     ] = None,
@@ -248,6 +697,7 @@ def scan(
         Optional[str],
         typer.Option(
             "--smb-domain",
+            hidden=True,
             help="SMB domain/workgroup for --deep SMB tool runs (requires --smb-user).",
         ),
     ] = None,
@@ -255,6 +705,7 @@ def scan(
         Optional[str],
         typer.Option(
             "--ssh-user",
+            hidden=True,
             help="Username for the --deep ssh-auth-methods NSE run (with --deep).",
         ),
     ] = None,
@@ -262,6 +713,7 @@ def scan(
         Optional[str],
         typer.Option(
             "--auth",
+            hidden=True,
             help=(
                 "Active login tier: none, anon, defaults, wordlist. "
                 "Default: anon, or defaults when --deep is used."
@@ -272,6 +724,7 @@ def scan(
         Optional[Path],
         typer.Option(
             "--users",
+            hidden=True,
             help="Username file, one per line (used only with --auth wordlist).",
         ),
     ] = None,
@@ -279,25 +732,29 @@ def scan(
         Optional[Path],
         typer.Option(
             "--passwords",
+            hidden=True,
             help="Password file, one per line (used only with --auth wordlist).",
         ),
     ] = None,
     max_attempts: Annotated[
         int,
         typer.Option(
-            "--max-attempts", help="Hard cap on login attempts per service."
+            "--max-attempts", help="Hard cap on login attempts per service.",
+            hidden=True,
         ),
     ] = DEFAULT_MAX_ATTEMPTS,
     attempt_delay: Annotated[
         float,
         typer.Option(
-            "--attempt-delay", help="Seconds to wait between login attempts."
+            "--attempt-delay", help="Seconds to wait between login attempts.",
+            hidden=True,
         ),
     ] = DEFAULT_ATTEMPT_DELAY,
     nmap_ftp: Annotated[
         Optional[str],
         typer.Option(
             "--nmap-ftp",
+            hidden=True,
             metavar="TARGET",
             help="Run 'nmap -Pn -sV -p 21' against one target first, then analyze the result.",
         ),
@@ -306,6 +763,7 @@ def scan(
         float,
         typer.Option(
             "--nmap-timeout",
+            hidden=True,
             help="Timeout in seconds for the optional --nmap-ftp probe.",
         ),
     ] = DEFAULT_NMAP_TIMEOUT,
@@ -313,6 +771,7 @@ def scan(
         Optional[Path],
         typer.Option(
             "--ftp-dir-wordlist",
+            hidden=True,
             help="Custom common-directory list for FTP (one entry per line).",
         ),
     ] = None,
@@ -320,6 +779,7 @@ def scan(
         bool,
         typer.Option(
             "--no-ftp-dir-enum",
+            hidden=True,
             help="Disable the built-in FTP common-directory check after login.",
         ),
     ] = False,
@@ -327,6 +787,7 @@ def scan(
         Optional[str],
         typer.Option(
             "--dns-domain",
+            hidden=True,
             help=(
                 "Domain/zone for DNS record enumeration and AXFR. "
                 "Default: derive from the scan's hostnames."
@@ -337,6 +798,7 @@ def scan(
         Optional[str],
         typer.Option(
             "--smtp-domain",
+            hidden=True,
             help=(
                 "Domain used in SMTP EHLO/script arguments and for deep "
                 "MX/SPF/DMARC lookups."
@@ -347,6 +809,7 @@ def scan(
         Optional[Path],
         typer.Option(
             "--smtp-users",
+            hidden=True,
             help=(
                 "Username list for the --deep Nmap smtp-enum-users script "
                 "(one per line, only with --deep)."
@@ -357,6 +820,7 @@ def scan(
         Optional[str],
         typer.Option(
             "--snmp-community",
+            hidden=True,
             help=(
                 "SNMP community string to use directly for --deep enumeration "
                 "(skips community discovery)."
@@ -367,6 +831,7 @@ def scan(
         Optional[Path],
         typer.Option(
             "--snmp-communities",
+            hidden=True,
             help=(
                 "Community-string wordlist for the --deep Nmap snmp-brute "
                 "discovery (one per line, only with --deep)."
@@ -377,6 +842,7 @@ def scan(
         bool,
         typer.Option(
             "--nfs-mount",
+            hidden=True,
             help=(
                 "With --deep, mount discovered NFS exports read-only and list "
                 "their files (requires root; safety limits apply)."
@@ -387,6 +853,7 @@ def scan(
         bool,
         typer.Option(
             "--nfs-download",
+            hidden=True,
             help=(
                 "With --nfs-mount, also download readable regular files from "
                 "the read-only NFS mounts (size/count limits apply)."
@@ -403,303 +870,184 @@ def scan(
         ),
     ] = False,
 ) -> None:
-    """Parse SCAN_XML, run the available checks, write report.html, report.md and findings.json."""
-    if timeout <= 0:
-        typer.echo("Error: --timeout must be greater than 0.", err=True)
-        raise typer.Exit(code=2)
-    if workers < 1:
-        typer.echo("Error: --workers must be at least 1.", err=True)
-        raise typer.Exit(code=2)
-    if nmap_timeout <= 0:
-        typer.echo("Error: --nmap-timeout must be greater than 0.", err=True)
-        raise typer.Exit(code=2)
-    if scan_file is None and nmap_ftp is None:
-        typer.echo("Error: provide SCAN_XML or --nmap-ftp TARGET.", err=True)
-        raise typer.Exit(code=2)
-    if scan_file is not None and nmap_ftp is not None:
-        typer.echo(
-            "Error: pass either SCAN_XML or --nmap-ftp TARGET, not both.",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    if no_ftp_dir_enum and ftp_dir_wordlist is not None:
-        typer.echo(
-            "Error: --ftp-dir-wordlist cannot be combined with --no-ftp-dir-enum.",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    if dns_domain is not None:
-        dns_domain = dns_domain.strip().rstrip(".").lower()
-        if not dns_domain or re.fullmatch(r"[a-z0-9_.-]+", dns_domain) is None:
-            typer.echo(
-                "Error: --dns-domain must be a domain name such as example.local.",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-    if smtp_domain is not None:
-        smtp_domain = smtp_domain.strip().rstrip(".").lower()
-        if not smtp_domain or re.fullmatch(r"[a-z0-9_.-]+", smtp_domain) is None:
-            typer.echo(
-                "Error: --smtp-domain must be a domain name such as example.local.",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-    if smtp_users is not None:
-        if not deep:
-            typer.echo(
-                "Error: --smtp-users is only used with --deep.",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-        if not smtp_users.is_file():
-            typer.echo(
-                f"Error: cannot read SMTP username list: {smtp_users}",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-    snmp_community = (snmp_community or "").strip() or None
-    if snmp_community is not None and not deep:
-        typer.echo(
-            "Error: --snmp-community is only used with --deep.",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    if snmp_communities is not None:
-        if snmp_community is not None:
-            typer.echo(
-                "Error: --snmp-community and --snmp-communities cannot be combined.",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-        if not deep:
-            typer.echo(
-                "Error: --snmp-communities is only used with --deep.",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-        if not snmp_communities.is_file():
-            typer.echo(
-                f"Error: cannot read SNMP community list: {snmp_communities}",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-    if nfs_mount and not deep:
-        typer.echo("Error: --nfs-mount is only used with --deep.", err=True)
-        raise typer.Exit(code=2)
-    if nfs_download and not nfs_mount:
-        typer.echo("Error: --nfs-download requires --nfs-mount.", err=True)
-        raise typer.Exit(code=2)
-    smb_user = (smb_user or "").strip() or None
-    smb_domain = (smb_domain or "").strip() or None
-    if smb_user is None and (smb_password is not None or smb_domain is not None):
-        typer.echo(
-            "Error: --smb-password and --smb-domain require --smb-user.",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    if smb_user is not None and not deep:
-        typer.echo(
-            "Error: --smb-user/--smb-password/--smb-domain are only used with --deep.",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    ssh_user = (ssh_user or "").strip() or None
-    if ssh_user is not None and not deep:
-        typer.echo(
-            "Error: --ssh-user is only used with --deep.",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    if auth is None:
-        auth = "defaults" if deep else "anon"
-    try:
-        auth_config = _build_auth_config(
-            auth, users, passwords, max_attempts, attempt_delay
-        )
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=2)
+    """Parse SCAN_XML, run the available checks, write report.html, report.md and findings.json.
 
-    dir_wordlist: tuple[str, ...] | None = None
-    if ftp_dir_wordlist is not None:
-        try:
-            dir_wordlist = load_wordlist(ftp_dir_wordlist)
-        except (OSError, ValueError) as exc:
-            typer.echo(f"Error: cannot load FTP directory wordlist: {exc}", err=True)
-            raise typer.Exit(code=2)
-    input_label: str
+    For the optional live single-target FTP probe, run: racon ftp-probe TARGET.
+    """
+    request = _new_request(ctx, config)
+    request.scan_file = scan_file
     if nmap_ftp is not None:
-        try:
-            target = validate_target(nmap_ftp)
-        except ValueError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=2)
-        output_dir = (
-            output if output is not None else _default_target_output_dir(target)
-        )
-        try:
-            probe = probe_ftp_target(target, output_dir, timeout=nmap_timeout)
-        except (NmapProbeError, OSError) as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1)
-        parsed = probe.scan
-        input_label = f"{target} (live nmap FTP probe)"
-    else:
-        assert scan_file is not None
-        try:
-            parsed = parse_nmap_xml(scan_file)
-        except NmapParseError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1)
-        except OSError as exc:
-            typer.echo(f"Error: cannot read {scan_file}: {exc}", err=True)
-            raise typer.Exit(code=1)
-        output_dir = (
-            output if output is not None else _default_output_dir(scan_file)
-        )
-        input_label = str(scan_file)
+        request.nmap_ftp = nmap_ftp
+    if _from_cli(ctx, "output"):
+        request.output = output
+    if _from_cli(ctx, "timeout"):
+        request.timeout = timeout
+    if _from_cli(ctx, "workers"):
+        request.workers = workers
+    if _from_cli(ctx, "deep"):
+        request.deep = deep
+    if _from_cli(ctx, "nmap_timeout"):
+        request.nmap_timeout = nmap_timeout
+    if _from_cli(ctx, "auth"):
+        request.ftp.auth = auth
+    if _from_cli(ctx, "users"):
+        request.ftp.users = users
+    if _from_cli(ctx, "passwords"):
+        request.ftp.passwords = passwords
+    if _from_cli(ctx, "max_attempts"):
+        request.ftp.max_attempts = max_attempts
+    if _from_cli(ctx, "attempt_delay"):
+        request.ftp.attempt_delay = attempt_delay
+    if _from_cli(ctx, "ftp_dir_wordlist"):
+        request.ftp.dir_wordlist = ftp_dir_wordlist
+    if _from_cli(ctx, "no_ftp_dir_enum") and no_ftp_dir_enum:
+        request.ftp.dir_enum = False
+    if _from_cli(ctx, "smb_user"):
+        request.smb.username = smb_user
+    if _from_cli(ctx, "smb_password"):
+        request.smb.password = smb_password
+    if _from_cli(ctx, "smb_domain"):
+        request.smb.domain = smb_domain
+    if _from_cli(ctx, "ssh_user"):
+        request.ssh.username = ssh_user
+    if _from_cli(ctx, "dns_domain"):
+        request.dns.domain = dns_domain
+    if _from_cli(ctx, "smtp_domain"):
+        request.smtp.domain = smtp_domain
+    if _from_cli(ctx, "smtp_users"):
+        request.smtp.users = smtp_users
+    if _from_cli(ctx, "snmp_community"):
+        request.snmp.community = snmp_community
+    if _from_cli(ctx, "snmp_communities"):
+        request.snmp.communities = snmp_communities
+    if _from_cli(ctx, "nfs_mount") and nfs_mount:
+        request.nfs.mount = True
+    if _from_cli(ctx, "nfs_download") and nfs_download:
+        request.nfs.download = True
 
-    interactive = not plain and _interactive_terminal()
-    console = None
-    if interactive:
-        from rich.console import Console
-
-        console = Console()
-        answers = collect_optional_inputs(
-            parsed,
-            console,
-            deep=deep,
-            current=OptionalInputs(
-                smb_user=smb_user,
-                smb_password=smb_password,
-                smb_domain=smb_domain,
-                dns_domain=dns_domain,
-                ssh_user=ssh_user,
-                smtp_domain=smtp_domain,
-                snmp_community=snmp_community,
-                snmp_communities=(
-                    str(snmp_communities)
-                    if snmp_communities is not None
-                    else None
-                ),
-            ),
+    legacy_names = (
+        "smb_user",
+        "smb_password",
+        "smb_domain",
+        "ssh_user",
+        "auth",
+        "users",
+        "passwords",
+        "max_attempts",
+        "attempt_delay",
+        "nmap_ftp",
+        "nmap_timeout",
+        "ftp_dir_wordlist",
+        "no_ftp_dir_enum",
+        "dns_domain",
+        "smtp_domain",
+        "smtp_users",
+        "snmp_community",
+        "snmp_communities",
+        "nfs_mount",
+        "nfs_download",
+    )
+    used_legacy = [
+        "--" + name.replace("_", "-")
+        for name in legacy_names
+        if _from_cli(ctx, name)
+    ]
+    if used_legacy:
+        typer.echo(
+            "Note: legacy option(s) "
+            + ", ".join(used_legacy)
+            + " are deprecated; use --config or the interactive prompts instead.",
+            err=True,
         )
-        if smb_user is None and answers.smb_user:
-            smb_user = answers.smb_user.strip() or None
-            if smb_user and answers.smb_password:
-                smb_password = answers.smb_password
-            if smb_user and answers.smb_domain:
-                smb_domain = answers.smb_domain.strip() or None
-        if ssh_user is None and answers.ssh_user:
-            ssh_user = answers.ssh_user.strip() or None
-        if snmp_community is None and answers.snmp_community:
-            snmp_community = answers.snmp_community.strip() or None
-        if dns_domain is None and answers.dns_domain:
-            candidate = answers.dns_domain.strip().rstrip(".").lower()
-            if not candidate or re.fullmatch(r"[a-z0-9_.-]+", candidate) is None:
-                typer.echo(
-                    "Error: DNS domain must be a domain name such as example.local.",
-                    err=True,
-                )
-                raise typer.Exit(code=2)
-            dns_domain = candidate
-        if smtp_domain is None and answers.smtp_domain:
-            candidate = answers.smtp_domain.strip().rstrip(".").lower()
-            if not candidate or re.fullmatch(r"[a-z0-9_.-]+", candidate) is None:
-                typer.echo(
-                    "Error: SMTP domain must be a domain name such as example.local.",
-                    err=True,
-                )
-                raise typer.Exit(code=2)
-            smtp_domain = candidate
+    _run_request(request, plain=plain)
 
-    plugin_list = default_plugins(
-        ftp_dir_wordlist=dir_wordlist,
-        ftp_dir_enum=not no_ftp_dir_enum,
-        smb_deep=deep,
-        dns_domain=dns_domain,
-        dns_deep=deep,
-        ssh_deep=deep,
-        ssh_user=ssh_user,
-        smtp_deep=deep,
-        smtp_domain=smtp_domain,
-        smtp_users=str(smtp_users) if smtp_users is not None else None,
-        snmp_deep=deep,
-        snmp_community=snmp_community,
-        snmp_communities=(
-            str(snmp_communities) if snmp_communities is not None else None
+ftp_probe_app = typer.Typer(
+    name="racon ftp-probe",
+    help="Run a live single-target Nmap FTP probe, then write the usual reports.",
+    add_completion=False,
+    no_args_is_help=True,
+)
+
+
+@ftp_probe_app.command()
+def ftp_probe(
+    ctx: typer.Context,
+    target: Annotated[
+        str,
+        typer.Argument(
+            help="Single IP address or hostname to probe on TCP/21 (authorized targets only).",
+            metavar="TARGET",
         ),
-        rpc_deep=deep,
-        rpc_mount=nfs_mount,
-        rpc_download=nfs_download,
-        smb_username=smb_user,
-        smb_password=smb_password,
-        smb_domain=smb_domain,
-    )
-
-    mode_label = (
-        f"{'deep' if deep else 'standard'} · "
-        f"{workers} worker{'s' if workers != 1 else ''} · "
-        f"auth {auth_config.tier.value}"
-    )
-    scan_started = time.monotonic()
-    try:
-        if interactive and console is not None:
-            dashboard = ScanDashboard(
-                input_label=input_label,
-                scan=parsed,
-                version=__version__,
-                mode_label=mode_label,
-                console=console,
-            )
-            try:
-                with dashboard:
-                    result = run_scan(
-                        parsed,
-                        output_dir,
-                        timeout=timeout,
-                        workers=workers,
-                        plugins=plugin_list,
-                        auth=auth_config,
-                        on_event=dashboard.handle,
-                    )
-            except KeyboardInterrupt:
-                console.print("\n[yellow]Scan cancelled.[/]")
-                raise typer.Exit(code=130)
-        else:
-            result = run_scan(
-                parsed,
-                output_dir,
-                timeout=timeout,
-                workers=workers,
-                plugins=plugin_list,
-                auth=auth_config,
-            )
-        scan_elapsed = time.monotonic() - scan_started
-        json_path, md_path, html_path = write_reports(
-            result, output_dir, generated_at=datetime.now(timezone.utc)
-        )
-    except OSError as exc:
-        typer.echo(f"Error: cannot write results to {output_dir}: {exc}", err=True)
-        raise typer.Exit(code=1)
-
-    if interactive and console is not None:
-        print_completion(
-            result,
-            input_label=input_label,
-            json_path=json_path,
-            md_path=md_path,
-            html_path=html_path,
-            elapsed=scan_elapsed,
-            console=console,
-        )
-    else:
-        _print_summary(
-            result, input_label, json_path, md_path, html_path, auth_config
-        )
+    ],
+    output: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--output",
+            "-o",
+            help="Output directory (default: results/ftp-<target>).",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-check socket timeout in seconds."),
+    ] = DEFAULT_TIMEOUT,
+    probe_timeout: Annotated[
+        float,
+        typer.Option(
+            "--probe-timeout",
+            help="Timeout in seconds for the live Nmap FTP probe (default: 120).",
+        ),
+    ] = DEFAULT_NMAP_TIMEOUT,
+    workers: Annotated[
+        int,
+        typer.Option("--workers", help="Number of checks to run in parallel."),
+    ] = DEFAULT_WORKERS,
+    deep: Annotated[
+        bool,
+        typer.Option(
+            "--deep",
+            help="Enable deep non-destructive checks for the probed FTP service.",
+        ),
+    ] = False,
+    plain: Annotated[
+        bool,
+        typer.Option(
+            "--plain",
+            help="Disable the live terminal dashboard and prompts (classic output).",
+        ),
+    ] = False,
+    config: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--config",
+            help="Load a TOML scan profile (for example optional FTP settings).",
+            exists=True,
+            dir_okay=False,
+            readable=True,
+        ),
+    ] = None,
+) -> None:
+    """Run the optional live FTP probe and analyze the resulting XML."""
+    request = _new_request(ctx, config)
+    request.nmap_ftp = target
+    if _from_cli(ctx, "output"):
+        request.output = output
+    if _from_cli(ctx, "timeout"):
+        request.timeout = timeout
+    if _from_cli(ctx, "probe_timeout"):
+        request.nmap_timeout = probe_timeout
+    if _from_cli(ctx, "workers"):
+        request.workers = workers
+    if _from_cli(ctx, "deep"):
+        request.deep = deep
+    _run_request(request, plain=plain)
 
 
 def main() -> None:
+    args = sys.argv[1:]
+    if args and args[0] == "ftp-probe":
+        ftp_probe_app(args=args[1:], prog_name="racon ftp-probe")
+        return
     app()
 
 

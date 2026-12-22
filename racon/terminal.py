@@ -18,8 +18,16 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from .capabilities import (
+    available_capabilities,
+    capability_by_key,
+    capability_enabled,
+    features_in_scan,
+    set_capability_enabled,
+)
 from .engine import JobInfo, ProgressEvent
 from .models import RunResult, Scan, Severity
+from .options import ScanRequest
 
 
 # ------------------------------------------------------------------------------
@@ -39,34 +47,6 @@ class OptionalInputs:
     smtp_domain: str | None = None
     snmp_community: str | None = None
     snmp_communities: str | None = None
-
-
-def features_in_scan(scan: Scan) -> set[str]:
-    """Return service families relevant to optional interactive inputs."""
-    features: set[str] = set()
-    for host in scan.hosts:
-        for service in host.services:
-            name = (service.name or "").strip().lower()
-            if service.port in {139, 445} or name in {
-                "smb",
-                "microsoft-ds",
-                "netbios-ssn",
-            }:
-                features.add("smb")
-            if service.port == 53 or name in {"domain", "dns", "ms-dns"}:
-                features.add("dns")
-            if service.port == 22 or name in {"ssh", "openssh", "ssh-alt"}:
-                features.add("ssh")
-            if service.port in {25, 465, 587} or name in {
-                "smtp",
-                "smtps",
-                "submission",
-                "smtp-alt",
-            }:
-                features.add("smtp")
-            if service.port == 161 or name == "snmp":
-                features.add("snmp")
-    return features
 
 
 def collect_optional_inputs(
@@ -165,6 +145,137 @@ def collect_optional_inputs(
         if community:
             answers.snmp_community = community
     return answers
+
+
+_SERVICE_LABELS = {
+    "ftp": "FTP",
+    "smb": "SMB",
+    "dns": "DNS",
+    "ssh": "SSH",
+    "smtp": "SMTP",
+    "snmp": "SNMP",
+    "nfs": "NFS/RPC",
+}
+
+
+def offer_deep_profile(
+    scan: Scan,
+    console: Console,
+    *,
+    deep: bool,
+    confirm: Callable[[str], bool] | None = None,
+) -> bool:
+    """Offer the deep profile on a TTY when --deep/config did not enable it."""
+    if deep:
+        return True
+    available = available_capabilities(scan)
+    labels: list[str] = []
+    for capability in available:
+        if capability.level != "deep":
+            continue
+        for service in capability.services:
+            label = _SERVICE_LABELS.get(service, service.upper())
+            if label not in labels:
+                labels.append(label)
+    if not labels:
+        return False
+
+    console.print()
+    console.print(
+        Text.assemble(
+            ("◆ Scan level", "bold cyan"),
+            ("   Deep checks available for " + ", ".join(labels), "dim"),
+        )
+    )
+    if confirm is not None:
+        return bool(confirm("Enable deep checks for these services?"))
+    return bool(
+        Confirm.ask(
+            "Enable deep checks for these services?",
+            default=False,
+            console=console,
+        )
+    )
+
+
+def collect_active_capabilities(
+    scan: Scan,
+    request: ScanRequest,
+    console: Console,
+    *,
+    confirm: Callable[[str], bool] | None = None,
+) -> None:
+    """Offer relevant active capabilities; blank/default answers leave them off."""
+    available = [
+        capability
+        for capability in available_capabilities(scan)
+        if capability.level == "active"
+    ]
+    heading_printed = False
+    for capability in available:
+        if capability_enabled(request, capability):
+            continue
+        if capability.requires and not all(
+            capability_enabled(request, capability_by_key(key))
+            for key in capability.requires
+        ):
+            continue
+        if not heading_printed:
+            console.print()
+            console.print(
+                Text.assemble(
+                    ("◆ Active options", "bold cyan"),
+                    ("   optional; skipped by default", "dim"),
+                )
+            )
+            heading_printed = True
+        if confirm is not None:
+            accepted = bool(confirm(capability.prompt or capability.title))
+        else:
+            accepted = bool(
+                Confirm.ask(
+                    capability.prompt or capability.title,
+                    default=False,
+                    console=console,
+                )
+            )
+        if accepted:
+            set_capability_enabled(request, capability.key, True)
+
+
+def choose_privilege_action(
+    capabilities,
+    console: Console,
+    *,
+    ask: Callable[..., str] | None = None,
+) -> str:
+    """Ask how to handle selected checks that require root.
+
+    Returns one of ``"rerun"``, ``"skip"`` or ``"cancel"``.
+    """
+    names = ", ".join(capability.title for capability in capabilities)
+    console.print()
+    console.print(
+        Text.assemble(
+            ("◆ Root privileges needed", "bold yellow"),
+            ("   " + names, "dim"),
+        )
+    )
+    console.print(
+        "  [r] re-run with sudo     [s] skip these checks     [c] cancel"
+    )
+    if ask is not None:
+        choice = ask("Choose r, s or c (default s)")
+    else:
+        choice = Prompt.ask(
+            "Choose",
+            choices=["r", "s", "c"],
+            default="s",
+            console=console,
+        )
+    return {"r": "rerun", "s": "skip", "c": "cancel"}.get(
+        str(choice).strip().lower(), "skip"
+    )
 
 
 # ------------------------------------------------------------------------------

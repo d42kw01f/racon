@@ -24,13 +24,13 @@ Racon reads an Nmap XML scan, automatically enumerates the open services it find
 
 | Service | Default checks | `--deep` adds |
 |---|---|---|
-| **FTP** (21) | NSE `ftp-anon` reuse; tiered login attempts (`anon` by default); root listing and common-directory checks after login; vsftpd 2.3.4 version hint | If `--auth` is not given, switches to the `defaults` credential tier (anonymous + 12 curated pairs); directory checks and listings are the same |
+| **FTP** (21) | NSE `ftp-anon` reuse; tiered login attempts (`anon` by default); root listing and common-directory checks after login; vsftpd 2.3.4 version hint | If `services.ftp.auth` is not set, switches to the `defaults` credential tier (anonymous + 12 curated pairs); directory checks and listings are the same |
 | **SMB** (139/445) | NSE reuse: signing, SMBv1, `smb-vuln-*`, shares, OS, users/groups/domains; active SMB2 negotiate signing check | Runs SMB NSE scripts; `smbclient -L` null-session and optional authenticated listing; `smbmap`; `enum4linux[-ng]`; structured share/user/group findings |
 | **DNS** (53/UDP or TCP) | `version.bind`, recursion check, NS/SOA/A/AAAA/MX/TXT enumeration and AXFR for a known domain | No extra checks — these already run by default |
 | **SSH** (22) | Banner/version parsing; NSE reuse: algorithms, host keys, authentication methods, SSHv1 | Runs SSH NSE scripts; `ssh-audit`; `ssh-keyscan` host keys with SHA256 fingerprints |
-| **SMTP** (25, 465, 587) | Native banner + `EHLO` capability/AUTH parsing (implicit TLS on 465); NSE reuse: commands, enumerated users, NTLM info, open relay, `smtp-vuln-*` VULNERABLE results | Runs `smtp-commands`, `smtp-enum-users`, `smtp-ntlm-info`, `smtp-open-relay` via Nmap; MX/SPF/DMARC lookups for `--smtp-domain` |
-| **SNMP** (161/UDP) | NSE reuse: `snmp-brute` communities, `snmp-info`, `snmp-sysdescr`, interfaces, netstat, processes, Windows system/users/shares/services/software | Runs `snmp-brute` for community discovery, then enumerates with Nmap SNMP scripts using the first valid community (or `--snmp-community`) |
-| **NFS / rpcbind** (111, 2049) | NSE reuse: `rpcinfo`, `nfs-showmount` exports, `nfs-ls` file listings, `nfs-statfs` | Runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap; flags world-accessible and writable exports. Optional `--nfs-mount` (root) mounts exports read-only and lists files; `--nfs-download` retrieves readable files |
+| **SMTP** (25, 465, 587) | Native banner + `EHLO` capability/AUTH parsing (implicit TLS on 465); NSE reuse: commands, enumerated users, NTLM info, open relay, `smtp-vuln-*` VULNERABLE results | Runs `smtp-commands`, `smtp-enum-users`, `smtp-ntlm-info`, `smtp-open-relay` via Nmap; MX/SPF/DMARC lookups when `services.smtp.domain` is set |
+| **SNMP** (161/UDP) | NSE reuse: `snmp-brute` communities, `snmp-info`, `snmp-sysdescr`, interfaces, netstat, processes, Windows system/users/shares/services/software | Runs `snmp-brute` for community discovery, then enumerates with Nmap SNMP scripts using the first valid community (or `services.snmp.community`) |
+| **NFS / rpcbind** (111, 2049) | NSE reuse: `rpcinfo`, `nfs-showmount` exports, `nfs-ls` file listings, `nfs-statfs` | Runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap; flags world-accessible and writable exports. Optional NFS browsing (root) mounts exports read-only and lists files; download retrieves readable files |
 
 **HTTP/HTTPS is intentionally not covered** — use manual tools for web. Other services and AD-specific enumeration (LDAP, Kerberos, AD CS) are not implemented yet. Racon only works on ports present in the input XML; it does not discover hosts or scan ports itself (except the optional single-target FTP probe described below).
 
@@ -49,7 +49,7 @@ Optional tools for `--deep` (missing tools are reported as warnings and skipped)
 | SSH | `nmap`, `ssh-audit`, `ssh-keyscan` (from `openssh-client`) |
 | SMTP | `nmap` (SMTP NSE scripts) |
 | SNMP | `nmap` (SNMP NSE scripts; `snmp-brute` may need root / raw-packet privileges) |
-| NFS / rpcbind | `nmap` (RPC/NFS NSE scripts); `mount`, `umount`, `find` (only for `--nfs-mount`) |
+| NFS / rpcbind | `nmap` (RPC/NFS NSE scripts); `mount`, `umount`, `find` (only for NFS browsing/download) |
 
 On Kali these are available from apt. Install the ones you need, for example:
 
@@ -121,114 +121,137 @@ In an interactive terminal, Racon shows the scan while it runs instead of a wall
 - **RECENTLY FINISHED** moves each completed check below with a green tick (or a yellow `!` when there were warnings), its finding/warning counts and duration.
 - The progress bar, finished-check total, finding count, warning count and elapsed time update live. When the report is written, a **SCAN COMPLETE** panel shows the summary, top findings and clickable paths for `report.html`, `report.md`, `findings.json` and `raw/`.
 
-### Optional inputs
+### Prompts and choices
 
-Before the live scan starts, Racon looks at the parsed XML and offers to collect optional context without rerunning the command:
+After parsing the XML, Racon knows which services are present and asks only relevant questions:
 
-- **DNS domain** and **SMTP domain** when those services are present;
-- with `--deep`: **SMB username/password/domain**, **SSH username** and **SNMP community**.
+- **Scan level** — if `--deep` was not passed, offers the deep checks available for the services found.
+- **Optional context** — DNS domain and SMTP domain; with deep checks also SMB username/password/domain, SSH username and SNMP community. Blank answers are skipped and passwords are hidden while typing.
+- **Active options** — when deep checks are on and NFS is present, asks whether to browse NFS exports read-only and, if so, whether to download readable files. Both are off by default.
+- **Root privileges needed** — if a selected option needs root (NFS browsing/download, or deep SNMP/UDP checks), Racon explains why and offers `[r]` re-run with sudo, `[s]` skip those checks, or `[c]` cancel. It never runs sudo silently.
 
-Answer `y` at the prompt, fill in only what you need, and leave any answer blank to skip it. Passwords are hidden while typing, and prompts are skipped for values already supplied on the command line. Press Enter at the initial confirmation to skip all optional inputs.
-
-The live dashboard and prompts are only used when stdin and stdout are terminals; pipes, logs and CI get the classic output automatically. Use `--plain` to force the classic output and skip prompts in an interactive terminal.
+Values already supplied by `--config` are not asked again. The live dashboard and prompts are only used when stdin and stdout are terminals; pipes, logs and CI get the classic output automatically. `--plain` forces classic output and skips prompts. Non-interactive runs skip root-required options with a warning.
 
 ## Usage
 
 ```bash
-racon scan.xml                                  # default --auth anon
-racon scan.xml --deep                           # deep non-destructive enumeration
-racon --nmap-ftp 10.10.10.5                     # live nmap -sV -p 21 probe, then analyze
-racon scan.xml --auth none                      # no active FTP logins
-racon scan.xml --auth defaults                  # curated FTP credentials
-racon scan.xml --auth wordlist --users users.txt --passwords passwords.txt
-racon scan.xml --ftp-dir-wordlist dirs.txt
-racon scan.xml --no-ftp-dir-enum
-racon scan.xml --dns-domain lab.test            # DNS records + AXFR target zone
-racon scan.xml --deep --smb-user alice --smb-password 'pw' --smb-domain LAB
-racon scan.xml --deep --ssh-user alice          # username for ssh-auth-methods
-racon scan.xml --smtp-domain lab.test           # EHLO domain + deep MX/SPF/DMARC lookups
-racon scan.xml --deep --smtp-users users.txt    # userdb for Nmap smtp-enum-users
-racon scan.xml --deep --snmp-community public   # skip community discovery
-racon scan.xml --deep --snmp-communities communities.txt
-sudo racon scan.xml --deep --nfs-mount         # read-only mount + list NFS exports
-sudo racon scan.xml --deep --nfs-mount --nfs-download  # also download readable files
+racon scan.xml                              # standard checks; interactive choices on a TTY
+racon scan.xml --deep                       # all deep non-destructive checks
+racon scan.xml --config profile.toml        # non-interactive run from a profile
 racon scan.xml --timeout 3 --workers 4 --output results/my-box
+racon ftp-probe 10.10.10.5                  # optional live FTP probe, then analyze
 ```
 
-Run `racon --help` for the complete option list.
-
-`--nfs-mount` needs root. If `racon` is installed in a user-local path (for example with pipx), run it as `sudo "$(command -v racon)" scan.xml --deep --nfs-mount`.
+Run `racon --help` for the complete public option list.
 
 ### Main options
 
 | Option | Meaning |
 |---|---|
-| `SCAN_XML` | Nmap XML scan (`nmap -oX`). Omit when using `--nmap-ftp`. |
+| `SCAN_XML` | Nmap XML scan (`nmap -oX`). |
 | `-o`, `--output PATH` | Output directory (default `results/<scan-name>/`). |
 | `--deep` | Enable the deep enumeration profile for supported services. |
-| `--plain` | Disable the live terminal dashboard and optional input prompts (classic output). Automatic when not running in a terminal. |
+| `--config FILE` | Load a TOML profile for service settings and non-interactive runs. |
+| `--plain` | Disable the live terminal dashboard and interactive prompts; classic output for scripts/CI. |
 | `--timeout SECONDS` | Per-check socket timeout (default 5). |
 | `--workers N` | Number of checks run in parallel (default 4). |
-| `--auth none\|anon\|defaults\|wordlist` | FTP login tier. Default: `anon`, or `defaults` when `--deep` is used. |
-| `--users FILE`, `--passwords FILE` | One entry per line, `#` comments ignored. Both required with `--auth wordlist`. |
-| `--max-attempts N` | Hard cap on FTP login attempts per service (default 16). |
-| `--attempt-delay SECONDS` | Delay between FTP login attempts (default 0.3). |
-| `--ftp-dir-wordlist FILE` | Custom directory-name list for FTP (one relative path per line). |
-| `--no-ftp-dir-enum` | Disable the FTP directory check. |
-| `--dns-domain NAME` | Domain/zone for DNS records and AXFR (otherwise derived from scan hostnames). |
-| `--smb-user`, `--smb-password`, `--smb-domain` | Authenticated SMB deep-tool runs; only valid with `--deep`. Password/domain require a user. |
-| `--ssh-user USER` | Username passed to Nmap's `ssh-auth-methods`; only valid with `--deep`. |
-| `--smtp-domain NAME` | Domain used in the SMTP `EHLO`, Nmap `smtp.domain`, and deep MX/SPF/DMARC lookups. |
-| `--smtp-users FILE` | Username list (one per line) passed to Nmap `smtp-enum-users` as `userdb`; only valid with `--deep`. |
-| `--snmp-community TEXT` | Community string to use directly for SNMP deep enumeration (skips `snmp-brute`); only valid with `--deep`. |
-| `--snmp-communities FILE` | Community-string wordlist passed to Nmap `snmp-brute` as `snmp-brute.communitiesdb`; only valid with `--deep` and not combinable with `--snmp-community`. |
-| `--nfs-mount` | With `--deep`, mount exports discovered by `nfs-showmount`/`nfs-ls` **read-only** and list their files (requires root; limits below). |
-| `--nfs-download` | With `--nfs-mount`, also download readable regular files from the read-only mount into `raw/.../nfs-downloads/`. |
-| `--nmap-ftp TARGET` | Run `nmap -Pn -sV -p 21 -oX - TARGET` first, then analyze. Single IP/hostname only. |
-| `--nmap-timeout SECONDS` | Timeout for the live FTP probe (default 120). |
+
+Service-specific settings are **not CLI flags**. Common ones are offered as interactive prompts after the scan is parsed; every one can be set as a key in the profile. The live FTP probe is a separate command, `racon ftp-probe TARGET` (see below).
+
+### Configuration file
+
+`--config PATH` loads a TOML profile. Relative paths are resolved from the profile's directory. Explicit CLI flags override profile values; interactive prompts fill in remaining choices on a TTY. Example:
+
+```toml
+deep = true
+output = "results/lab"
+timeout = 5
+workers = 4
+
+[services.ftp]
+auth = "defaults"          # none | anon | defaults | wordlist
+# users = "users.txt"
+# passwords = "passwords.txt"
+# max_attempts = 16
+# attempt_delay = 0.3
+# dir_wordlist = "dirs.txt"
+# dir_enum = true
+
+[services.smb]
+username = "alice"
+password_env = "RACON_SMB_PASSWORD"
+domain = "LAB"
+
+[services.dns]
+domain = "lab.test"
+
+[services.ssh]
+username = "alice"
+
+[services.smtp]
+domain = "lab.test"
+# users = "smtp-users.txt"
+
+[services.snmp]
+# community = "public"
+# communities = "snmp-communities.txt"
+
+[services.nfs]
+mount = true
+download = true
+```
+
+- Every profile field is optional and defaults to the normal CLI/prompt value when omitted.
+- SMB passwords: use `password_env = "ENV_VAR"` (recommended) or `password` in a protected profile file. A missing environment variable is an error.
+- Paths for wordlists and `output` are relative to the profile directory.
+- `--plain`/non-TTY runs never prompt, so put all desired settings in the profile. For root-required NFS browse/download in an unattended run, start Racon under sudo (for example `sudo "$(command -v racon)" scan.xml --deep --config profile.toml`); interactive runs offer to re-run with sudo.
+- Legacy per-service flags from v0.16 are still accepted as hidden deprecated aliases for this release and print a deprecation notice. New usage should use prompts or a profile.
 
 ### Deep mode
 
 `--deep` turns on the active enumeration profile for the services Racon supports:
 
-- **FTP:** default FTP credential tier becomes `defaults` (anonymous + 12 curated pairs) unless `--auth` is passed explicitly. Directory enumeration and the version hint still run.
+- **FTP:** default FTP credential tier becomes `defaults` (anonymous + 12 curated pairs) unless `services.ftp.auth` is set explicitly. Directory enumeration and the version hint still run.
 - **SMB:** runs `smb2-security-mode,smb-security-mode,smb-protocols,smb-enum-shares,smb-enum-users,smb-enum-groups,smb-enum-domains,smb-os-discovery,smb-vuln-ms17-010` via Nmap; then `smbclient -L` null-session listing, `smbmap`, and `enum4linux-ng -A` (or `enum4linux -a`). Tool output is parsed into findings and saved as raw artifacts.
 - **SSH:** runs `ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1` via Nmap; `ssh-audit` for weak/legacy algorithms; `ssh-keyscan` for host keys (SHA256 fingerprints computed locally).
-- **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `--smtp-domain`, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `--smtp-users`, passes `userdb=…` to `smtp-enum-users`.
-- **SNMP:** runs `snmp-brute` over UDP (Nmap's bundled community list by default, or `--snmp-communities FILE`) to find valid community strings. If one is found — or if `--snmp-community` is supplied — runs `snmp-info,snmp-sysdescr,snmp-interfaces,snmp-netstat,snmp-processes,snmp-win32-system,snmp-win32-users,snmp-win32-shares,snmp-win32-services,snmp-win32-software` with `creds.snmp=<community>,snmp.version=v2c`.
-- **NFS / rpcbind:** once per host (primary RPC service preferred), runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap against ports 111, 2049 and any other matched RPC ports (including dynamic `mountd`/`nlockmgr` ports). With `--nfs-mount` (root), mounts the discovered exports read-only and lists their files; see NFS notes.
+- **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `services.smtp.domain` set, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `services.smtp.users` set, passes `userdb=…` to `smtp-enum-users`.
+- **SNMP:** runs `snmp-brute` over UDP (Nmap's bundled community list by default, or `services.snmp.communities`) to find valid community strings. If one is found — or if `services.snmp.community` is supplied — runs `snmp-info,snmp-sysdescr,snmp-interfaces,snmp-netstat,snmp-processes,snmp-win32-system,snmp-win32-users,snmp-win32-shares,snmp-win32-services,snmp-win32-software` with `creds.snmp=<community>,snmp.version=v2c`.
+- **NFS / rpcbind:** once per host (primary RPC service preferred), runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap against ports 111, 2049 and any other matched RPC ports (including dynamic `mountd`/`nlockmgr` ports). When NFS browsing is enabled via Active options or `[services.nfs] mount = true` (root), mounts the discovered exports read-only and lists their files; see NFS notes.
 - **DNS:** checks are already active in the default run; `--deep` only adds a warning when no domain is known for record/AXFR checks.
 
-Deep tools run anonymously unless credentials are supplied. For SMB:
+Deep tools run anonymously unless credentials are supplied. For SMB, answer the credentials prompts or add this to your profile:
 
-```bash
-racon scan.xml --deep --smb-user alice --smb-password 'wonderland' --smb-domain LAB
+```toml
+[services.smb]
+username = "alice"
+password_env = "RACON_SMB_PASSWORD"
+domain = "LAB"
 ```
 
 With credentials, the Nmap SMB scripts, authenticated `smbclient -L`, `smbmap` and `enum4linux[-ng]` all receive the username/password; SMB null-session checking still runs separately. Credentials appear in local subprocess argument lists while tools run, so protect your shell history/process list accordingly. Missing tools produce warnings; each deep tool has a 300-second timeout. Authentication-denied outcomes are recorded silently rather than as warnings.
 
 ### FTP credential tiers
 
-| `--auth` | What Racon tries |
+| `services.ftp.auth` | What Racon tries |
 |---|---|
 | `none` | No active login attempts (NSE `ftp-anon` reuse still applies) |
 | `anon` (default) | anonymous and guest candidates with blank/example passwords |
 | `defaults` | `anon` candidates plus 12 common username/password pairs |
-| `wordlist` | `anon` candidates plus every `--users` × `--passwords` pair (curated defaults are not added) |
+| `wordlist` | `anon` candidates plus every `services.ftp.users` × `services.ftp.passwords` pair (curated defaults are not added) |
 
-Racon stops at the first successful FTP login, applies `--max-attempts` per service, and logs every attempt to `ftp-auth.txt`. Rejected logins are recorded but are not warnings.
+Racon stops at the first successful FTP login, applies `services.ftp.max_attempts` per service, and logs every attempt to `ftp-auth.txt`. Rejected logins are recorded but are not warnings.
 
 ### FTP directory checks
 
-After a successful FTP login, Racon checks 30 built-in common directory names relative to the login directory with `CWD`, then lists each hit. Use `--ftp-dir-wordlist FILE` for custom relative paths or `--no-ftp-dir-enum` to disable this. Results are info findings plus `ftp-dirs.txt`. **No file contents are downloaded.**
+After a successful FTP login, Racon checks 30 built-in common directory names relative to the login directory with `CWD`, then lists each hit. Set `services.ftp.dir_wordlist` to a file for custom relative paths or `services.ftp.dir_enum = false` to disable this. Results are info findings plus `ftp-dirs.txt`. **No file contents are downloaded.**
 
 ### DNS notes
 
-DNS checks run once per host on the primary DNS service (TCP preferred over UDP when both are present). The domain comes from `--dns-domain` or is derived from scan hostnames (e.g. `dc01.lab.test` also tries `lab.test`). Without a domain, only `version.bind` and the recursion check run. `--deep` then warns and suggests `--dns-domain`.
+DNS checks run once per host on the primary DNS service (TCP preferred over UDP when both are present). The domain comes from `services.dns.domain` (or the DNS domain prompt) or is derived from scan hostnames (e.g. `dc01.lab.test` also tries `lab.test`). Without a domain, only `version.bind` and the recursion check run. Deep mode then warns and suggests setting a domain.
 
 ### SMTP notes
 
-The SMTP plugin matches services named `smtp`, `smtps`, `submission` or `smtp-alt`, and ports 25, 465 and 587. Every default run reads the greeting and sends `EHLO <domain>` (domain from `--smtp-domain`, default `racon.local`), saving the transcript to `smtp-session.txt`. Capabilities and advertised `AUTH` mechanisms become info findings (`smtp-commands`, `smtp-auth-methods`). Port 465 / service name `smtps` uses implicit TLS with certificate verification disabled for enumeration; STARTTLS upgrade is **not** attempted.
+The SMTP plugin matches services named `smtp`, `smtps`, `submission` or `smtp-alt`, and ports 25, 465 and 587. Every default run reads the greeting and sends `EHLO <domain>` (domain from `services.smtp.domain` / the SMTP domain prompt, default `racon.local`), saving the transcript to `smtp-session.txt`. Capabilities and advertised `AUTH` mechanisms become info findings (`smtp-commands`, `smtp-auth-methods`). Port 465 / service name `smtps` uses implicit TLS with certificate verification disabled for enumeration; STARTTLS upgrade is **not** attempted.
 
 Reused NSE output becomes:
 
@@ -238,7 +261,7 @@ Reused NSE output becomes:
 - `smtp-open-relay` → **high / confirmed** `smtp-open-relay` “SMTP server is an open relay”
 - `smtp-vuln-*` with a VULNERABLE result → **high / likely** finding (the NSE script id is used as the finding id)
 
-Deep mode runs the four enumeration scripts above with Nmap and saves `smtp-nse.xml`. The Nmap `userdb` for `smtp-enum-users` can be set with `--smtp-users FILE`; the default Nmap user database is used otherwise. With `--smtp-domain` on the primary SMTP service, deep mode also looks up **MX**, **SPF** (TXT starting `v=spf1`) and **DMARC** (TXT at `_dmarc.<domain>`) via the system DNS resolver and writes `smtp-mail-dns.txt`. No SMTP emails are sent, and no SMTP authentication/password guessing is performed.
+Deep mode runs the four enumeration scripts above with Nmap and saves `smtp-nse.xml`. The Nmap `userdb` for `smtp-enum-users` can be set with `services.smtp.users`; the default Nmap user database is used otherwise. With `services.smtp.domain` on the primary SMTP service, deep mode also looks up **MX**, **SPF** (TXT starting `v=spf1`) and **DMARC** (TXT at `_dmarc.<domain>`) via the system DNS resolver and writes `smtp-mail-dns.txt`. No SMTP emails are sent, and no SMTP authentication/password guessing is performed.
 
 ### SNMP notes
 
@@ -252,10 +275,10 @@ With `--deep`, Racon runs two Nmap stages over UDP:
 1. `nmap -Pn -sU -p <port> --script snmp-brute [--script-args snmp-brute.communitiesdb=FILE] -oX - HOST`
    - default community list: Nmap's bundled `nselib/data/snmpcommunities.lst`
    - raw XML saved as `snmp-brute.xml`
-2. with the first valid community (or `--snmp-community`), runs the enumeration script set above using `--script-args creds.snmp=<community>,snmp.version=v2c`
+2. with the first valid community (or `services.snmp.community`), runs the enumeration script set above using `--script-args creds.snmp=<community>,snmp.version=v2c`
    - raw XML saved as `snmp-enum.xml`
 
-`--snmp-community` skips stage 1. `--snmp-community` and `--snmp-communities` are mutually exclusive. A valid community discovered through `snmp-brute` becomes the **high / confirmed** `snmp-community` finding. UDP scanning and `snmp-brute` generally require root/raw-socket privileges on Kali. Racon never calls `snmpset`, never checks write access, and does not query trap port 162/UDP.
+`services.snmp.community` skips stage 1 and cannot be combined with `services.snmp.communities`. A valid community discovered through `snmp-brute` becomes the **high / confirmed** `snmp-community` finding. UDP scanning and `snmp-brute` generally require root/raw-socket privileges on Kali; interactive Racon offers to re-run with sudo when this check is selected. Racon never calls `snmpset`, never checks write access, and does not query trap port 162/UDP.
 
 **Not implemented:** SNMPv3 username/auth/priv credential guessing or offline cracking, Metasploit `snmp_login`/`snmp_enum*`, `onesixtyone`/`snmp-check`/`snmpwalk` wrappers, SNMP write tests or device configuration changes.
 
@@ -278,9 +301,9 @@ nmap -Pn -p 111,2049[,other matched RPC ports] --script rpcinfo,nfs-showmount,nf
 
 Raw XML is saved as `rpc-nse.xml`; per-script output is `rpcinfo-nse.txt`, `nfs-showmount-nse.txt`, `nfs-ls-nse.txt` and `nfs-statfs-nse.txt`. By default Racon does not mount shares or download contents. Export options such as `ro`/`rw` and `no_root_squash` are not shown by `nfs-showmount`, so writable is inferred only from `nfs-ls` access flags. The `showmount` and `rpcinfo` binaries are not wrapped separately; the Nmap NSE equivalents are used. MSRPC (Windows RPC on 135/593) is not part of this plugin.
 
-#### Read-only NFS export browsing (`--nfs-mount`)
+#### Read-only NFS export browsing and downloads
 
-Add `--nfs-mount` to `--deep` (and run as root). Racon takes export paths discovered by `nfs-showmount` (falling back to `nfs-ls` volumes), mounts up to 8 exports one at a time with:
+Enable NFS browsing through the **Active options** prompt (after deep checks are enabled) or with `[services.nfs] mount = true` in a profile. It requires `deep = true`/`--deep` and root. Racon takes export paths discovered by `nfs-showmount` (falling back to `nfs-ls` volumes), mounts up to 8 exports one at a time with:
 
 ```text
 mount -t nfs -o ro,nolock,soft,timeo=30,retrans=2 HOST:/export TEMPDIR
@@ -288,9 +311,9 @@ mount -t nfs -o ro,nolock,soft,timeo=30,retrans=2 HOST:/export TEMPDIR
 
 It lists up to 6 levels and 1000 entries per export with `find` (not following symlinks), saves the listing as `nfs-browse-01.txt` (numbers follow the export order) and creates an info finding `nfs-browse:N`. Each successful mount is unmounted with `umount -l` afterwards (a failed unmount is recorded as a warning). Racon mounts **read-only**, never writes to the export, and only removes unmounted temporary directories.
 
-Add `--nfs-download` to also copy readable regular files from the read-only mount. Limits: **20 files per export**, **2 MiB per file** and **20 MiB total per export**. Files land under `raw/<host>/<proto><port>/nfs-downloads/export-NN/...` and appear as evidence on an info finding `nfs-download:N`. Directories and symlinks are not downloaded; listing paths are filtered so they cannot escape the export.
+Set `[services.nfs] download = true` (or answer yes to the download prompt) to also copy readable regular files from the read-only mount. Limits: **20 files per export**, **2 MiB per file** and **20 MiB total per export**. Files land under `raw/<host>/<proto><port>/nfs-downloads/export-NN/...` and appear as evidence on an info finding `nfs-download:N`. Directories and symlinks are not downloaded; listing paths are filtered so they cannot escape the export.
 
-`--nfs-mount` requires `--deep`; `--nfs-download` requires `--nfs-mount`. If Racon is not running as root, or `mount`/`umount`/`find` is missing, the browse step records a warning and skips. A failed mount, failed listing or failed unmount is a warning; the scan continues. Listings are truncated to the entry limit, and listing or download failures never abort other checks.
+NFS browsing requires deep checks; download requires browsing. If Racon is not running as root, interactive mode offers to re-run with sudo, skip the root-required checks, or cancel. Non-interactive runs skip them with a warning. If `mount`/`umount`/`find` is missing, the browse step records a warning and skips. A failed mount, failed listing or failed unmount is a warning; the scan continues. Listings are truncated to the entry limit, and listing or download failures never abort other checks.
 
 ### Interactive SMB client (`racon-smb`)
 
@@ -308,15 +331,21 @@ racon-smb 10.10.10.5 --port 139
 - With `--share`, it opens an **interactive** smbclient session; commands you type there (`ls`, `get`, `put`, etc.) behave exactly as in smbclient. This is manual and outside Racon's read-only checks.
 - Credentials passed as CLI arguments are visible in the local process list.
 
-## Live Nmap FTP probe
+## Live Nmap FTP probe (`racon ftp-probe`)
 
-`--nmap-ftp TARGET` is an alternative to supplying a scan file (do not use both). It runs:
+The live single-target probe is a separate command:
+
+```bash
+racon ftp-probe TARGET
+```
+
+It runs:
 
 ```text
 nmap -Pn -sV -p 21 -oX - TARGET
 ```
 
-with `--nmap-timeout` (default 120 s), saves the raw XML as `<output>/nmap-ftp.xml`, and analyzes it. `TARGET` must be a single IP address or hostname — no ranges or CIDR. If Nmap is missing or fails, Racon exits nonzero with an error and writes no report.
+The Nmap probe timeout is `--probe-timeout` (default 120 s); per-check and runtime options are `--timeout`, `--workers`, `--deep`, `--plain`, `--config` and `--output/-o`. Racon saves the raw XML as `<output>/nmap-ftp.xml` and analyzes it. `TARGET` must be a single IP address or hostname — no ranges or CIDR. If Nmap is missing or fails, Racon exits nonzero with an error and writes no report.
 
 ## Output and findings
 
@@ -340,8 +369,8 @@ results/<scan-name>/
             ├── enum4linux.txt          # enum4linux output (--deep)
             ├── ssh-banner.txt          # SSH banner
             ├── ssh-audit.txt           # ssh-audit output (--deep)
-            ├── nfs-browse-01.txt       # read-only NFS export listing (--nfs-mount)
-            ├── nfs-downloads/          # downloaded NFS files (--nfs-download)
+            ├── nfs-browse-01.txt       # read-only NFS export listing (NFS browse)
+            ├── nfs-downloads/          # downloaded NFS files (NFS download)
             └── ...                     # per-service raw evidence
 ```
 
@@ -370,8 +399,8 @@ This starts fake services on loopback (including a pyftpdlib anonymous FTP serve
 Racon is a **non-destructive enumeration** tool, not an exploitation framework.
 
 - **Not implemented yet:** HTTP/HTTPS, databases, MSRPC (Windows RPC on 135/593), RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
-- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only. NFS is not mounted and no file contents are downloaded; export options/no-root-squash are not verified.
-- **Never automated:** exploitation, post-exploitation, write tests, file content downloads, password brute force beyond the bounded FTP tiers/opt-in wordlist.
+- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only. NFS is mounted only read-only and only when explicitly selected; export options/no-root-squash are not verified.
+- **Never automated:** exploitation, post-exploitation, write tests, or password brute force beyond the bounded FTP tiers/opt-in wordlist. NFS file downloads happen only when explicitly selected and within the documented limits.
 - The generic banner grab runs on open TCP ports only. UDP services are inventory-only except DNS.
 - Deep-tool output formats can vary by version; tests use mocked tool subprocesses and loopback fixture servers. Real Kali/tool smoke testing is recommended before relying on a new environment.
 
@@ -388,7 +417,9 @@ The suite uses Nmap XML fixtures, loopback servers (FTP, SMB2-negotiate, UDP/TCP
 
 ```text
 racon/
-├── cli.py            CLI
+├── cli.py            CLI, scan command and `ftp-probe` command
+├── options.py        typed ScanRequest, TOML profile loader/writer
+├── capabilities.py   capability metadata, service detection, root requirements
 ├── models.py         Host, Service, Finding, Evidence, ...
 ├── nmap.py           Nmap XML parser
 ├── nmap_probe.py     optional live nmap -Pn -sV -p 21 probe

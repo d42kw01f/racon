@@ -21,31 +21,30 @@ def test_version_flag():
 def test_help_flag():
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0, result.output
-    assert "SCAN_XML" in result.output
-    assert "--timeout" in result.output
-    assert "--workers" in result.output
-    assert "--auth" in result.output
-    assert "--max-attempts" in result.output
-    assert "--attempt-delay" in result.output
-    assert "--users" in result.output
-    assert "--passwords" in result.output
-    assert "--nmap-ftp" in result.output
-    assert "--nmap-timeout" in result.output
-    assert "--ftp-dir-wordlist" in result.output
-    assert "--no-ftp-dir-enum" in result.output
-    assert "--deep" in result.output
-    assert "--dns-domain" in result.output
-    assert "--smb-user" in result.output
-    assert "--smb-password" in result.output
-    assert "--smb-domain" in result.output
-    assert "--ssh-user" in result.output
-    assert "--smtp-domain" in result.output
-    assert "--smtp-users" in result.output
-    assert "--snmp-community" in result.output
-    assert "--snmp-communities" in result.output
-    assert "--plain" in result.output
-    assert "--nfs-mount" in result.output
-    assert "--nfs-download" in result.output
+    for visible in (
+        "SCAN_XML",
+        "--timeout",
+        "--workers",
+        "--deep",
+        "--plain",
+        "--config",
+        "--output",
+        "--version",
+        "ftp-probe",
+    ):
+        assert visible in result.output
+    for hidden in (
+        "--auth",
+        "--smb-user",
+        "--ssh-user",
+        "--smtp-users",
+        "--snmp-community",
+        "--nfs-mount",
+        "--nfs-download",
+        "--nmap-ftp",
+        "--ftp-dir-wordlist",
+    ):
+        assert hidden not in result.output
 
 
 def test_loopback_scan_writes_outputs(workdir: Path):
@@ -826,3 +825,414 @@ def test_deep_nfs_flags_reach_plugins(workdir: Path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert captured["rpc_mount"] is True
     assert captured["rpc_download"] is True
+
+
+def test_config_profile_wires_plugins_and_cli_overrides(
+    workdir: Path, monkeypatch
+):
+    profile = workdir / "profile.toml"
+    profile.write_text(
+        """\
+deep = true
+
+[services.ftp]
+dir_enum = false
+
+[services.smb]
+username = "bob"
+password_env = "RACON_TEST_SMB_PASSWORD"
+domain = "LAB"
+
+[services.dns]
+domain = "lab.test"
+
+[services.ssh]
+username = "alice"
+
+[services.smtp]
+domain = "mail.lab.test"
+
+[services.snmp]
+community = "public"
+
+[services.nfs]
+mount = true
+download = true
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RACON_TEST_SMB_PASSWORD", "wonderland")
+    captured = {}
+
+    def fake_default_plugins(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr("racon.cli.default_plugins", fake_default_plugins)
+    out = workdir / "out"
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--config",
+            str(profile),
+            "--output",
+            str(out),
+            "--dns-domain",
+            "Override.Test",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["smb_deep"] is True
+    assert captured["dns_deep"] is True
+    assert captured["ssh_deep"] is True
+    assert captured["smtp_deep"] is True
+    assert captured["snmp_deep"] is True
+    assert captured["rpc_deep"] is True
+    assert captured["smb_username"] == "bob"
+    assert captured["smb_password"] == "wonderland"
+    assert captured["smb_domain"] == "LAB"
+    assert captured["dns_domain"] == "override.test"
+    assert captured["ssh_user"] == "alice"
+    assert captured["smtp_domain"] == "mail.lab.test"
+    assert captured["snmp_community"] == "public"
+    assert captured["rpc_mount"] is True
+    assert captured["rpc_download"] is True
+    assert captured["ftp_dir_enum"] is False
+    assert (out / "report.md").exists()
+
+
+def test_invalid_config_profile_exits_with_error(workdir: Path):
+    profile = workdir / "bad.toml"
+    profile.write_text("[services.nope]\ndomain = 'x'\n", encoding="utf-8")
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--config",
+            str(profile),
+            "--output",
+            str(workdir / "out"),
+        ],
+    )
+    assert result.exit_code == 2
+    assert "unknown config section" in result.output
+
+
+def test_interactive_deep_offer_enables_deep_plugins(
+    workdir: Path, monkeypatch
+):
+    from racon.terminal import OptionalInputs
+
+    monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
+    called = {}
+
+    def fake_offer(scan, console, *, deep):
+        called["deep"] = deep
+        return True
+
+    monkeypatch.setattr("racon.cli.offer_deep_profile", fake_offer)
+    monkeypatch.setattr(
+        "racon.cli.collect_optional_inputs",
+        lambda scan, console, *, deep, current: current,
+    )
+    monkeypatch.setattr(
+        "racon.cli.collect_active_capabilities",
+        lambda scan, request, console: None,
+    )
+    captured = {}
+
+    def fake_default_plugins(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr("racon.cli.default_plugins", fake_default_plugins)
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert called["deep"] is False
+    assert captured["smb_deep"] is True
+    assert captured["ssh_deep"] is True
+    assert captured["rpc_deep"] is True
+
+
+def write_nfs_scan(workdir: Path) -> Path:
+    path = workdir / "nfs_scan.xml"
+    path.write_text(
+        """<?xml version="1.0"?>
+<nmaprun scanner="nmap" args="nmap -p 111,2049 127.0.0.1" version="7.95">
+  <host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/>
+    <ports>
+      <port protocol="tcp" portid="111"><state state="open"/><service name="rpcbind"/></port>
+      <port protocol="tcp" portid="2049"><state state="open"/><service name="nfs"/></port>
+    </ports>
+  </host>
+</nmaprun>
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_sudo_prompt_skip_disables_root_capabilities(
+    workdir: Path, monkeypatch
+):
+    monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
+    monkeypatch.setattr("racon.cli._running_as_root", lambda: False)
+    monkeypatch.setattr(
+        "racon.cli.collect_optional_inputs",
+        lambda scan, console, *, deep, current: current,
+    )
+    monkeypatch.setattr(
+        "racon.cli.collect_active_capabilities",
+        lambda scan, request, console: None,
+    )
+    seen_caps = []
+
+    def fake_choose(caps, console):
+        seen_caps.extend(cap.key for cap in caps)
+        return "skip"
+
+    monkeypatch.setattr("racon.cli.choose_privilege_action", fake_choose)
+    captured = {}
+
+    def fake_default_plugins(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr("racon.cli.default_plugins", fake_default_plugins)
+    result = runner.invoke(
+        app,
+        [
+            str(write_nfs_scan(workdir)),
+            "--deep",
+            "--nfs-mount",
+            "--output",
+            str(workdir / "out"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen_caps == ["nfs.mount"]
+    assert captured["rpc_deep"] is True
+    assert captured["rpc_mount"] is False
+
+
+def test_sudo_prompt_cancel_exits_without_scanning(workdir: Path, monkeypatch):
+    monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
+    monkeypatch.setattr("racon.cli._running_as_root", lambda: False)
+    monkeypatch.setattr(
+        "racon.cli.collect_optional_inputs",
+        lambda scan, console, *, deep, current: current,
+    )
+    monkeypatch.setattr(
+        "racon.cli.collect_active_capabilities",
+        lambda scan, request, console: None,
+    )
+    monkeypatch.setattr(
+        "racon.cli.choose_privilege_action", lambda caps, console: "cancel"
+    )
+    called = []
+    monkeypatch.setattr(
+        "racon.cli.default_plugins", lambda **kwargs: called.append(kwargs) or []
+    )
+    result = runner.invoke(
+        app,
+        [
+            str(write_nfs_scan(workdir)),
+            "--deep",
+            "--nfs-mount",
+            "--output",
+            str(workdir / "out"),
+        ],
+    )
+    assert result.exit_code == 130
+    assert called == []
+
+
+def test_sudo_prompt_rerun_hands_off_to_sudo(workdir: Path, monkeypatch):
+    monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
+    monkeypatch.setattr("racon.cli._running_as_root", lambda: False)
+    monkeypatch.setattr(
+        "racon.cli.collect_optional_inputs",
+        lambda scan, console, *, deep, current: current,
+    )
+    monkeypatch.setattr(
+        "racon.cli.collect_active_capabilities",
+        lambda scan, request, console: None,
+    )
+    monkeypatch.setattr(
+        "racon.cli.choose_privilege_action", lambda caps, console: "rerun"
+    )
+    handed_off = {}
+    monkeypatch.setattr(
+        "racon.cli._reexec_with_sudo",
+        lambda request: handed_off.setdefault("request", request) and 0,
+    )
+    called = []
+    monkeypatch.setattr(
+        "racon.cli.default_plugins", lambda **kwargs: called.append(kwargs) or []
+    )
+    result = runner.invoke(
+        app,
+        [
+            str(write_nfs_scan(workdir)),
+            "--deep",
+            "--nfs-mount",
+            "--output",
+            str(workdir / "out"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert handed_off["request"].nfs.mount is True
+    assert called == []
+
+
+def test_noninteractive_root_capabilities_are_skipped(
+    workdir: Path, monkeypatch
+):
+    monkeypatch.setattr("racon.cli._running_as_root", lambda: False)
+    captured = {}
+
+    def fake_default_plugins(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr("racon.cli.default_plugins", fake_default_plugins)
+    result = runner.invoke(
+        app,
+        [
+            str(write_nfs_scan(workdir)),
+            "--deep",
+            "--nfs-mount",
+            "--nfs-download",
+            "--output",
+            str(workdir / "out"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "root privileges required" in result.output
+    assert captured["rpc_deep"] is True
+    assert captured["rpc_mount"] is False
+    assert captured["rpc_download"] is False
+
+
+def test_reexec_with_sudo_uses_private_snapshot(workdir: Path, monkeypatch):
+    import subprocess
+
+    from racon.cli import _reexec_with_sudo
+    from racon.options import NfsOptions, ScanRequest
+
+    scan = write_nfs_scan(workdir)
+    request = ScanRequest(
+        scan_file=scan,
+        deep=True,
+        output=workdir / "out",
+        nfs=NfsOptions(mount=True),
+    )
+    monkeypatch.setattr(
+        "racon.cli.shutil.which",
+        lambda name: "/usr/bin/sudo" if name == "sudo" else None,
+    )
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs["env"]
+        snapshot = Path(command[command.index("--config") + 1])
+        captured["snapshot"] = snapshot.read_text(encoding="utf-8")
+        captured["snapshot_path"] = snapshot
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("racon.cli.subprocess.run", fake_run)
+    assert _reexec_with_sudo(request) == 0
+    command = captured["command"]
+    assert command[0] == "/usr/bin/sudo"
+    assert command[1] == "--preserve-env=RACON_NO_PROMPT"
+    assert "-m" in command and "racon" in command
+    assert str(scan) in command
+    assert captured["env"]["RACON_NO_PROMPT"] == "1"
+    assert "deep = true" in captured["snapshot"]
+    assert "[services.nfs]" in captured["snapshot"]
+    assert "mount = true" in captured["snapshot"]
+    assert not captured["snapshot_path"].exists()
+
+
+def test_ftp_probe_command_runs_shared_pipeline(workdir: Path, monkeypatch):
+    from racon.cli import ftp_probe_app
+    from racon.models import Scan
+    from racon.nmap_probe import FtpProbeResult
+
+    calls = {}
+
+    def fake_probe(target, output_dir, *, timeout):
+        calls.update(target=target, output_dir=str(output_dir), timeout=timeout)
+        return FtpProbeResult(
+            scan=Scan(source="fake live probe"),
+            xml_path=Path(output_dir) / "nmap-ftp.xml",
+            command=("nmap", "-Pn", "-sV", "-p", "21", "-oX", "-", target),
+        )
+
+    monkeypatch.setattr("racon.cli.probe_ftp_target", fake_probe)
+    out = workdir / "out"
+    result = runner.invoke(
+        ftp_probe_app,
+        [
+            "192.0.2.10",
+            "--output",
+            str(out),
+            "--probe-timeout",
+            "2",
+            "--plain",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls["target"] == "192.0.2.10"
+    assert calls["timeout"] == 2.0
+    assert (out / "report.md").exists()
+
+
+def test_main_dispatches_ftp_probe_command(monkeypatch):
+    import racon.cli as cli
+
+    captured = {}
+
+    def fake_probe_app(*, args, prog_name):
+        captured.update(args=args, prog_name=prog_name)
+
+    monkeypatch.setattr(cli, "ftp_probe_app", fake_probe_app)
+    monkeypatch.setattr(
+        cli.sys, "argv", ["racon", "ftp-probe", "192.0.2.10", "--plain"]
+    )
+    cli.main()
+    assert captured["args"] == ["192.0.2.10", "--plain"]
+    assert captured["prog_name"] == "racon ftp-probe"
+
+
+def test_real_interactive_prompts_default_to_skip(workdir: Path, monkeypatch):
+    monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
+    monkeypatch.setattr("racon.cli.default_plugins", lambda **kwargs: [])
+    scan = workdir / "udp-scan.xml"
+    scan.write_text(
+        """<?xml version="1.0"?>
+<nmaprun scanner="nmap" args="nmap -sU -p 53 127.0.0.1" version="7.95">
+<host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/>
+<ports><port protocol="udp" portid="53"><state state="open"/><service name="domain"/></port></ports>
+</host></nmaprun>
+""",
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app,
+        [str(scan), "--output", str(workdir / "out")],
+        input="n\nn\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "Enable deep checks" in result.output
+    assert "Add these values now?" in result.output
+    assert "SCAN COMPLETE" in result.output
