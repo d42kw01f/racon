@@ -45,6 +45,7 @@ class OptionalInputs:
     dns_domain: str | None = None
     ssh_user: str | None = None
     smtp_domain: str | None = None
+    http_host_header: str | None = None
     snmp_community: str | None = None
     snmp_communities: str | None = None
 
@@ -75,6 +76,8 @@ def collect_optional_inputs(
         labels.append("SSH username")
     if "smtp" in features and not answers.smtp_domain:
         labels.append("SMTP domain")
+    if "http" in features and not answers.http_host_header:
+        labels.append("HTTP Host header")
     if (
         "snmp" in features
         and deep
@@ -133,6 +136,12 @@ def collect_optional_inputs(
         domain = ask_fn("SMTP/email domain for EHLO, MX/SPF/DMARC (blank = skip)").strip()
         if domain:
             answers.smtp_domain = domain
+    if "http" in features and not answers.http_host_header:
+        host_header = ask_fn(
+            "HTTP Host header override (blank = target address)"
+        ).strip()
+        if host_header:
+            answers.http_host_header = host_header
     if (
         "snmp" in features
         and deep
@@ -153,6 +162,7 @@ _SERVICE_LABELS = {
     "dns": "DNS",
     "ssh": "SSH",
     "smtp": "SMTP",
+    "http": "HTTP/HTTPS",
     "snmp": "SNMP",
     "nfs": "NFS/RPC",
 }

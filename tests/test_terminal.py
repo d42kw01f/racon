@@ -334,3 +334,26 @@ def test_choose_privilege_action_choices():
         )
     assert "Root privileges needed" in buffer.getvalue()
     assert "NFS read-only export browsing" in buffer.getvalue()
+
+
+def test_collect_optional_inputs_offers_http_host_header():
+    console, buffer = console_buffer()
+    scan = Scan(
+        hosts=[
+            Host(
+                addresses=[Address("10.0.0.5", "ipv4")],
+                services=[Service(port=8080, protocol="tcp", name="http")],
+            )
+        ]
+    )
+    answers = collect_optional_inputs(
+        scan,
+        console,
+        deep=False,
+        confirm=lambda _q: True,
+        ask=lambda question: (
+            "vhost.lab.test" if "HTTP Host" in question else ""
+        ),
+    )
+    assert answers.http_host_header == "vhost.lab.test"
+    assert "HTTP Host header" in buffer.getvalue()

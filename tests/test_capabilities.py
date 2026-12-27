@@ -25,6 +25,7 @@ def make_scan() -> Scan:
                     Service(port=161, protocol="udp", name="snmp"),
                     Service(port=111, protocol="tcp", name="rpcbind"),
                     Service(port=2049, protocol="tcp", name="nfs"),
+                    Service(port=8080, protocol="tcp", name="http-alt"),
                 ],
             )
         ]
@@ -39,6 +40,7 @@ def test_features_in_scan_covers_all_service_families():
         "ssh",
         "smtp",
         "snmp",
+        "http",
         "nfs",
     }
 
@@ -49,6 +51,7 @@ def test_capabilities_depend_on_deep_and_active_choices():
     selected = selected_capabilities(request, scan)
     assert "deep.ftp" in selected
     assert "deep.snmp" in selected
+    assert "deep.http" in selected
     assert "deep.nfs" in selected
     assert "nfs.mount" not in selected
     assert {cap.key for cap in capabilities_requiring_root(request, scan)} == {

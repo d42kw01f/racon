@@ -324,6 +324,17 @@ def _validate_request(request: ScanRequest) -> AuthConfig:
     if request.ssh.username is not None and not request.deep:
         typer.echo("Error: --ssh-user is only used with --deep.", err=True)
         raise typer.Exit(code=2)
+    request.http.host_header = (
+        (request.http.host_header or "").strip() or None
+    )
+    if request.http.host_header is not None and (
+        "\r" in request.http.host_header or "\n" in request.http.host_header
+    ):
+        typer.echo(
+            "Error: HTTP Host header must not contain CR or LF characters.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
 
     auth_value = request.ftp.auth
     if auth_value is None:
@@ -351,6 +362,7 @@ def _apply_optional_answers(
     request.dns.domain = answers.dns_domain
     request.ssh.username = answers.ssh_user
     request.smtp.domain = answers.smtp_domain
+    request.http.host_header = answers.http_host_header
     request.snmp.community = answers.snmp_community
     request.snmp.communities = (
         Path(answers.snmp_communities) if answers.snmp_communities else None
@@ -477,6 +489,7 @@ def _run_request(request: ScanRequest, *, plain: bool) -> None:
                 dns_domain=request.dns.domain,
                 ssh_user=request.ssh.username,
                 smtp_domain=request.smtp.domain,
+                http_host_header=request.http.host_header,
                 snmp_community=request.snmp.community,
                 snmp_communities=(
                     str(request.snmp.communities)
@@ -531,6 +544,8 @@ def _run_request(request: ScanRequest, *, plain: bool) -> None:
         smb_deep=cap_enabled("deep.smb"),
         dns_domain=request.dns.domain,
         dns_deep=cap_enabled("deep.dns"),
+        http_deep=cap_enabled("deep.http"),
+        http_host_header=request.http.host_header,
         ssh_deep=cap_enabled("deep.ssh"),
         ssh_user=request.ssh.username,
         smtp_deep=cap_enabled("deep.smtp"),

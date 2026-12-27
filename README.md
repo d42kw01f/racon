@@ -29,10 +29,11 @@ Racon reads an Nmap XML scan, automatically enumerates the open services it find
 | **DNS** (53/UDP or TCP) | `version.bind`, recursion check, NS/SOA/A/AAAA/MX/TXT enumeration and AXFR for a known domain | No extra checks — these already run by default |
 | **SSH** (22) | Banner/version parsing; NSE reuse: algorithms, host keys, authentication methods, SSHv1 | Runs SSH NSE scripts; `ssh-audit`; `ssh-keyscan` host keys with SHA256 fingerprints |
 | **SMTP** (25, 465, 587) | Native banner + `EHLO` capability/AUTH parsing (implicit TLS on 465); NSE reuse: commands, enumerated users, NTLM info, open relay, `smtp-vuln-*` VULNERABLE results | Runs `smtp-commands`, `smtp-enum-users`, `smtp-ntlm-info`, `smtp-open-relay` via Nmap; MX/SPF/DMARC lookups when `services.smtp.domain` is set |
+| **HTTP / HTTPS** (80, 443, common web ports) | Native `GET /` and `GET /robots.txt`; NSE reuse for `http-title`, `http-headers`, `http-methods`, `http-auth-finder`, `http-enum`, `http-git`, `ssl-cert`, `ssl-enum-ciphers` | Runs the read-only HTTP NSE scripts with `-sV` (plus `ssl-cert`/`ssl-enum-ciphers` on HTTPS); adds risky-method, `.git`-exposure and legacy-TLS findings |
 | **SNMP** (161/UDP) | NSE reuse: `snmp-brute` communities, `snmp-info`, `snmp-sysdescr`, interfaces, netstat, processes, Windows system/users/shares/services/software | Runs `snmp-brute` for community discovery, then enumerates with Nmap SNMP scripts using the first valid community (or `services.snmp.community`) |
 | **NFS / rpcbind** (111, 2049) | NSE reuse: `rpcinfo`, `nfs-showmount` exports, `nfs-ls` file listings, `nfs-statfs` | Runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap; flags world-accessible and writable exports. Optional NFS browsing (root) mounts exports read-only and lists files; download retrieves readable files |
 
-**HTTP/HTTPS is intentionally not covered** — use manual tools for web. Other services and AD-specific enumeration (LDAP, Kerberos, AD CS) are not implemented yet. Racon only works on ports present in the input XML; it does not discover hosts or scan ports itself (except the optional single-target FTP probe described below).
+Other services and AD-specific enumeration (LDAP, Kerberos, AD CS) are not implemented yet. Racon only works on ports present in the input XML; it does not discover hosts or scan ports itself (except the optional single-target FTP probe described below).
 
 ## Requirements
 
@@ -48,6 +49,7 @@ Optional tools for `--deep` (missing tools are reported as warnings and skipped)
 | SMB | `nmap`, `smbclient`, `smbmap`, `enum4linux-ng` or `enum4linux` |
 | SSH | `nmap`, `ssh-audit`, `ssh-keyscan` (from `openssh-client`) |
 | SMTP | `nmap` (SMTP NSE scripts) |
+| HTTP / HTTPS | `nmap` (HTTP/TLS NSE scripts; native HTTP checks need no extra tool) |
 | SNMP | `nmap` (SNMP NSE scripts; `snmp-brute` may need root / raw-packet privileges) |
 | NFS / rpcbind | `nmap` (RPC/NFS NSE scripts); `mount`, `umount`, `find` (only for NFS browsing/download) |
 
@@ -126,7 +128,7 @@ In an interactive terminal, Racon shows the scan while it runs instead of a wall
 After parsing the XML, Racon knows which services are present and asks only relevant questions:
 
 - **Scan level** — if `--deep` was not passed, offers the deep checks available for the services found.
-- **Optional context** — DNS domain and SMTP domain; with deep checks also SMB username/password/domain, SSH username and SNMP community. Blank answers are skipped and passwords are hidden while typing.
+- **Optional context** — DNS domain, SMTP domain and HTTP Host header; with deep checks also SMB username/password/domain, SSH username and SNMP community. Blank answers are skipped and passwords are hidden while typing.
 - **Active options** — when deep checks are on and NFS is present, asks whether to browse NFS exports read-only and, if so, whether to download readable files. Both are off by default.
 - **Root privileges needed** — if a selected option needs root (NFS browsing/download, or deep SNMP/UDP checks), Racon explains why and offers `[r]` re-run with sudo, `[s]` skip those checks, or `[c]` cancel. It never runs sudo silently.
 
@@ -199,6 +201,9 @@ domain = "lab.test"
 [services.nfs]
 mount = true
 download = true
+
+[services.http]
+# host_header = "vhost.lab.test"
 ```
 
 - Every profile field is optional and defaults to the normal CLI/prompt value when omitted.
@@ -215,6 +220,7 @@ download = true
 - **SMB:** runs `smb2-security-mode,smb-security-mode,smb-protocols,smb-enum-shares,smb-enum-users,smb-enum-groups,smb-enum-domains,smb-os-discovery,smb-vuln-ms17-010` via Nmap; then `smbclient -L` null-session listing, `smbmap`, and `enum4linux-ng -A` (or `enum4linux -a`). Tool output is parsed into findings and saved as raw artifacts.
 - **SSH:** runs `ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1` via Nmap; `ssh-audit` for weak/legacy algorithms; `ssh-keyscan` for host keys (SHA256 fingerprints computed locally).
 - **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `services.smtp.domain` set, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `services.smtp.users` set, passes `userdb=…` to `smtp-enum-users`.
+- **HTTP / HTTPS:** runs `http-title,http-headers,http-methods,http-auth-finder,http-enum,http-git` via Nmap (with `-sV`), plus `ssl-cert,ssl-enum-ciphers` on HTTPS; see HTTP notes.
 - **SNMP:** runs `snmp-brute` over UDP (Nmap's bundled community list by default, or `services.snmp.communities`) to find valid community strings. If one is found — or if `services.snmp.community` is supplied — runs `snmp-info,snmp-sysdescr,snmp-interfaces,snmp-netstat,snmp-processes,snmp-win32-system,snmp-win32-users,snmp-win32-shares,snmp-win32-services,snmp-win32-software` with `creds.snmp=<community>,snmp.version=v2c`.
 - **NFS / rpcbind:** once per host (primary RPC service preferred), runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap against ports 111, 2049 and any other matched RPC ports (including dynamic `mountd`/`nlockmgr` ports). When NFS browsing is enabled via Active options or `[services.nfs] mount = true` (root), mounts the discovered exports read-only and lists their files; see NFS notes.
 - **DNS:** checks are already active in the default run; `--deep` only adds a warning when no domain is known for record/AXFR checks.
@@ -262,6 +268,25 @@ Reused NSE output becomes:
 - `smtp-vuln-*` with a VULNERABLE result → **high / likely** finding (the NSE script id is used as the finding id)
 
 Deep mode runs the four enumeration scripts above with Nmap and saves `smtp-nse.xml`. The Nmap `userdb` for `smtp-enum-users` can be set with `services.smtp.users`; the default Nmap user database is used otherwise. With `services.smtp.domain` on the primary SMTP service, deep mode also looks up **MX**, **SPF** (TXT starting `v=spf1`) and **DMARC** (TXT at `_dmarc.<domain>`) via the system DNS resolver and writes `smtp-mail-dns.txt`. No SMTP emails are sent, and no SMTP authentication/password guessing is performed.
+
+### HTTP / HTTPS notes
+
+The HTTP plugin matches `http`, `https`, `http-proxy`, `http-alt`, `https-alt`, `http-mgmt` and `http-wmap`, plus common web ports (80, 443, 3000, 5000, 7001, 8000, 8008, 8080, 8081, 8088, 8443, 8888, 9000, 9090). A service is treated as HTTPS when Nmap reports an SSL tunnel/service or the port is 443/8443. Every HTTP service is checked individually.
+
+Default checks are read-only:
+
+- Native `GET /` and `GET /robots.txt` with the scan timeout; TLS certificates are not verified.
+- The `Host` header defaults to the target address and non-default port. Set `services.http.host_header` (or answer the HTTP Host header prompt) for virtual-host routing.
+- `GET /` saves status, response headers, HTML title and up to 512 KiB of body to `http-root.txt`; findings include `http-root` (reachable service/status/Server/title), `http-auth` when `WWW-Authenticate` is present, and `http-robots` when `robots.txt` lists paths.
+- NSE reuse: `http-title`; `http-headers`; `http-methods` (plus low `http-risky-methods` for methods such as PUT/DELETE/TRACE/PATCH); `http-auth-finder`; `http-enum` (info `http-enum-paths`); `http-git` (high `http-git-exposure`); `ssl-cert`; `ssl-enum-ciphers` (plus low `tls-legacy-protocols` for SSLv3/TLSv1.0/TLSv1.1).
+
+With `--deep`, Racon runs once per HTTP service:
+
+```text
+nmap -Pn -sV --version-light -p PORT --script http-title,http-headers,http-methods,http-auth-finder,http-enum,http-git -oX - HOST
+```
+
+On HTTPS services the script list also includes `ssl-cert,ssl-enum-ciphers`; a configured Host header is passed as `http.host`. The raw XML is saved as `http-nse.xml` and each script output as `<script-id>-nse.txt`. `http-enum` sends a fixed set of discovery requests (and is only run by deep mode); Racon performs no login attempts, brute force, custom web fuzzing or exploit checks.
 
 ### SNMP notes
 
@@ -398,8 +423,8 @@ This starts fake services on loopback (including a pyftpdlib anonymous FTP serve
 
 Racon is a **non-destructive enumeration** tool, not an exploitation framework.
 
-- **Not implemented yet:** HTTP/HTTPS, databases, MSRPC (Windows RPC on 135/593), RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
-- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only. NFS is mounted only read-only and only when explicitly selected; export options/no-root-squash are not verified.
+- **Not implemented yet:** databases, MSRPC (Windows RPC on 135/593), RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
+- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only. NFS is mounted only read-only and only when explicitly selected; export options/no-root-squash are not verified. HTTP checks do not include authentication, brute force, custom fuzzing, or vulnerability/exploit scripts beyond the listed NSE discovery scripts.
 - **Never automated:** exploitation, post-exploitation, write tests, or password brute force beyond the bounded FTP tiers/opt-in wordlist. NFS file downloads happen only when explicitly selected and within the documented limits.
 - The generic banner grab runs on open TCP ports only. UDP services are inventory-only except DNS.
 - Deep-tool output formats can vary by version; tests use mocked tool subprocesses and loopback fixture servers. Real Kali/tool smoke testing is recommended before relying on a new environment.
@@ -411,7 +436,7 @@ source .venv/bin/activate
 pytest -q
 ```
 
-The suite uses Nmap XML fixtures, loopback servers (FTP, SMB2-negotiate, UDP/TCP DNS with AXFR, SSH banner, SMTP plain/implicit TLS) and mocked Nmap/smbclient/ssh-audit/ssh-keyscan subprocesses. No external targets are contacted.
+The suite uses Nmap XML fixtures, loopback servers (FTP, SMB2-negotiate, UDP/TCP DNS with AXFR, SSH banner, SMTP plain/implicit TLS, HTTP and HTTPS) and mocked Nmap/smbclient/ssh-audit/ssh-keyscan/http NSE subprocesses. No external targets are contacted.
 
 ## Project layout
 
@@ -433,6 +458,7 @@ racon/
 │   ├── base.py       ServicePlugin interface and CheckContext
 │   ├── ftp.py        FTP checks
 │   ├── smb.py        SMB checks
+│   ├── http.py       HTTP/HTTPS checks
 │   ├── dns.py        DNS checks
 │   ├── ssh.py        SSH checks
 │   ├── smtp.py       SMTP checks

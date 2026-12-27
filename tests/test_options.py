@@ -5,6 +5,7 @@ import pytest
 from racon.options import (
     ConfigError,
     FtpOptions,
+    HttpOptions,
     NfsOptions,
     ScanRequest,
     SmbOptions,
@@ -58,6 +59,9 @@ communities = "communities.txt"
 [services.nfs]
 mount = true
 download = true
+
+[services.http]
+host_header = "vhost.lab.test"
 """,
         encoding="utf-8",
     )
@@ -90,6 +94,7 @@ download = true
         community="public", communities=cfgdir / "communities.txt"
     )
     assert request.nfs == NfsOptions(mount=True, download=True)
+    assert request.http.host_header == "vhost.lab.test"
 
 
 def test_config_password_env_missing(workdir: Path, monkeypatch):
@@ -140,6 +145,7 @@ def test_dump_config_round_trip(workdir: Path):
         smb=SmbOptions(username="bob", password="secret", domain="LAB"),
         ssh=SshOptions(username="alice"),
         nfs=NfsOptions(mount=True, download=True),
+        http=HttpOptions(host_header="vhost.lab.test"),
     )
     request.dns.domain = "lab.test"
     request.smtp = SmtpOptions(domain="mail.lab.test", users=workdir / "smtp.txt")

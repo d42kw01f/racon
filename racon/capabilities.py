@@ -58,6 +58,12 @@ CAPABILITIES: tuple[Capability, ...] = (
         requires_root=True,
     ),
     Capability(
+        "deep.http",
+        "Deep HTTP/HTTPS enumeration",
+        frozenset({"http"}),
+        "deep",
+    ),
+    Capability(
         "deep.nfs",
         "Deep NFS/RPC enumeration",
         frozenset({"nfs"}),
@@ -105,6 +111,7 @@ def features_in_scan(scan: Scan) -> set[str]:
         "ssh": "ssh",
         "smtp": "smtp",
         "snmp": "snmp",
+        "http": "http",
         "rpc": "nfs",
     }
     features: set[str] = set()

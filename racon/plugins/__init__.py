@@ -15,6 +15,8 @@ def default_plugins(
     smb_domain: str | None = None,
     dns_domain: str | None = None,
     dns_deep: bool = False,
+    http_deep: bool = False,
+    http_host_header: str | None = None,
     ssh_deep: bool = False,
     ssh_user: str | None = None,
     smtp_deep: bool = False,
@@ -35,6 +37,7 @@ def default_plugins(
     from .ftp import FtpPlugin
     from .smb import SmbPlugin
     from .dns import DnsPlugin
+    from .http import HttpPlugin
     from .ssh import SshPlugin
     from .smtp import SmtpPlugin
     from .snmp import SnmpPlugin
@@ -52,6 +55,7 @@ def default_plugins(
             domain=smb_domain,
         ),
         DnsPlugin(domain=dns_domain, deep=dns_deep),
+        HttpPlugin(deep=http_deep, host_header=http_host_header),
         SshPlugin(deep=ssh_deep, user=ssh_user),
         SmtpPlugin(deep=smtp_deep, domain=smtp_domain, users=smtp_users),
         SnmpPlugin(

@@ -858,6 +858,9 @@ community = "public"
 [services.nfs]
 mount = true
 download = true
+
+[services.http]
+host_header = "vhost.lab.test"
 """,
         encoding="utf-8",
     )
@@ -889,6 +892,8 @@ download = true
     assert captured["smtp_deep"] is True
     assert captured["snmp_deep"] is True
     assert captured["rpc_deep"] is True
+    assert captured["http_deep"] is True
+    assert captured["http_host_header"] == "vhost.lab.test"
     assert captured["smb_username"] == "bob"
     assert captured["smb_password"] == "wonderland"
     assert captured["smb_domain"] == "LAB"

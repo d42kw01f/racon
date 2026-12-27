@@ -70,6 +70,11 @@ class NfsOptions:
 
 
 @dataclass
+class HttpOptions:
+    host_header: str | None = None
+
+
+@dataclass
 class ScanRequest:
     """Everything a scan needs, independent of how it was configured."""
 
@@ -87,6 +92,7 @@ class ScanRequest:
     smtp: SmtpOptions = field(default_factory=SmtpOptions)
     snmp: SnmpOptions = field(default_factory=SnmpOptions)
     nfs: NfsOptions = field(default_factory=NfsOptions)
+    http: HttpOptions = field(default_factory=HttpOptions)
     disabled_capabilities: set[str] = field(default_factory=set)
 
 
@@ -103,6 +109,7 @@ _SERVICES = {
     "smtp": {"domain", "users"},
     "snmp": {"community", "communities"},
     "nfs": {"mount", "download"},
+    "http": {"host_header"},
 }
 
 
@@ -258,6 +265,11 @@ def apply_config(request: ScanRequest, config_path: Path) -> None:
                 request.nfs.download = _bool(
                     section["download"], "services.nfs.download"
                 )
+        elif name == "http":
+            if "host_header" in section:
+                request.http.host_header = _str(
+                    section["host_header"], "services.http.host_header"
+                )
 
 
 # ------------------------------------------------------------------------------
@@ -323,4 +335,5 @@ def dump_config(request: ScanRequest) -> str:
         {"community": request.snmp.community, "communities": request.snmp.communities},
     )
     section("nfs", {"mount": request.nfs.mount, "download": request.nfs.download})
+    section("http", {"host_header": request.http.host_header})
     return "\n".join(lines) + "\n"
