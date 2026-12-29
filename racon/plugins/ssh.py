@@ -18,6 +18,7 @@ import re
 import shutil
 import socket
 import subprocess
+from collections.abc import Sequence
 from typing import Callable
 
 from ..banner import banner_excerpt
@@ -37,6 +38,7 @@ from .base import CheckContext, ServicePlugin
 SSH_SERVICE_NAMES = frozenset({"ssh", "openssh", "ssh-alt"})
 SSH_PORTS = frozenset({22})
 _DEEP_SSH_SCRIPTS = "ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1"
+_MAX_SHARED_SSH_USERS = 25
 _SSH_AUTH_METHODS = (
     "publickey",
     "password",
@@ -245,11 +247,21 @@ class SshPlugin(ServicePlugin):
         *,
         deep: bool = False,
         user: str | None = None,
+        extra_users: Sequence[str] | None = None,
         tool_timeout: float = 300.0,
         runner: Callable[..., subprocess.CompletedProcess] | None = None,
     ) -> None:
         self._deep = deep
         self._user = (user or "").strip() or None
+        self._extra_users = tuple(
+            dict.fromkeys(
+                cleaned
+                for cleaned in (
+                    (value or "").strip() for value in (extra_users or ())
+                )
+                if cleaned
+            )
+        )
         self._tool_timeout = tool_timeout
         self._runner = runner
 
@@ -374,6 +386,8 @@ class SshPlugin(ServicePlugin):
         service: Service,
         ctx: CheckContext,
         script: ScriptResult,
+        *,
+        username: str | None = None,
     ) -> list[Finding]:
         script_id = (script.id or "").strip().lower()
         output = script.output or ""
@@ -420,24 +434,39 @@ class SshPlugin(ServicePlugin):
             methods = parse_ssh_auth_methods(output)
             if not methods:
                 return []
-            artifact = self._save_nse(ctx, script.id, output)
+            safe_user = (
+                _SAFE_NAME_RE.sub("_", username)[:40] if username else None
+            )
+            artifact = self._save_nse(
+                ctx,
+                f"{script.id}-{safe_user}" if safe_user else script.id,
+                output,
+            )
+            finding_id = "ssh-auth-methods"
+            title = "SSH authentication methods: " + ", ".join(methods)
+            excerpt = "Supported methods: " + ", ".join(methods)
+            if username:
+                finding_id += f":{username}"
+                title = (
+                    f"SSH authentication methods for {username}: "
+                    + ", ".join(methods)
+                )
+                excerpt = f"User: {username}; {excerpt}"
             return [
                 Finding(
-                    id="ssh-auth-methods",
+                    id=finding_id,
                     host=host.address,
                     port=service.port,
                     protocol=service.protocol,
                     service=service.name or "ssh",
-                    title="SSH authentication methods: " + ", ".join(methods),
+                    title=title,
                     category=Category.INFO,
                     severity=Severity.INFO,
                     confidence=Confidence.CONFIRMED,
                     evidence=[
                         Evidence(
                             source="nse",
-                            excerpt=banner_excerpt(
-                                "Supported methods: " + ", ".join(methods)
-                            ),
+                            excerpt=banner_excerpt(excerpt),
                             artifact=artifact,
                         )
                     ],
@@ -619,6 +648,102 @@ class SshPlugin(ServicePlugin):
                     continue
                 seen.add(key)
                 findings.extend(self._nse_findings(host, service, ctx, script))
+        if self._extra_users:
+            findings.extend(
+                self._deep_extra_user_auth(
+                    host, service, ctx, executable
+                )
+            )
+        return findings
+
+    def _deep_extra_user_auth(
+        self,
+        host: Host,
+        service: Service,
+        ctx: CheckContext,
+        executable: str,
+    ) -> list[Finding]:
+        users = [
+            username
+            for username in self._extra_users
+            if not self._user
+            or username.casefold() != self._user.casefold()
+        ]
+        if len(users) > _MAX_SHARED_SSH_USERS:
+            ctx.warn(
+                f"deep SSH: checking only the first {_MAX_SHARED_SSH_USERS} "
+                f"of {len(users)} shared usernames"
+            )
+            users = users[:_MAX_SHARED_SSH_USERS]
+        findings: list[Finding] = []
+        for index, username in enumerate(users, 1):
+            command = [
+                executable,
+                "-Pn",
+                "-p",
+                str(service.port),
+                "--script",
+                "ssh-auth-methods",
+                "--script-args",
+                f"ssh.user={username}",
+                "-oX",
+                "-",
+                host.address,
+            ]
+            code, stdout, stderr, error = self._run_tool(command)
+            if error:
+                ctx.warn(
+                    f"deep SSH auth methods for {username}: {error}"
+                )
+                continue
+            if code != 0:
+                detail = _one_line(stderr)[:200] or "no stderr"
+                ctx.warn(
+                    f"deep SSH auth methods for {username}: nmap exited "
+                    f"with code {code}: {detail}"
+                )
+                continue
+            if not stdout.strip():
+                ctx.warn(
+                    f"deep SSH auth methods for {username}: nmap returned "
+                    "no XML output"
+                )
+                continue
+            ctx.save_artifact(
+                f"ssh-auth-methods-user-{index:02d}.xml", stdout
+            )
+            try:
+                parsed_scan = parse_nmap_xml_bytes(stdout.encode("utf-8"))
+            except NmapParseError as exc:
+                ctx.warn(
+                    f"deep SSH auth methods for {username}: could not parse "
+                    f"nmap XML: {exc}"
+                )
+                continue
+            hosts = [
+                item
+                for item in parsed_scan.hosts
+                if item.address == host.address
+            ] or parsed_scan.hosts
+            for parsed_host in hosts:
+                scripts = list(parsed_host.scripts)
+                scripts.extend(
+                    script
+                    for parsed_service in parsed_host.services
+                    for script in parsed_service.scripts
+                )
+                for script in scripts:
+                    if (script.id or "").strip().lower() != "ssh-auth-methods":
+                        continue
+                    findings.extend(
+                        self._nse_findings(
+                            host,
+                            service,
+                            ctx,
+                            script,
+                            username=username,
+                        )
+                    )
         return findings
 
     def _deep_ssh_audit(

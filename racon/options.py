@@ -81,6 +81,7 @@ class ScanRequest:
     scan_file: Path | None = None
     nmap_ftp: str | None = None
     output: Path | None = None
+    usernames: Path | None = None
     timeout: float = DEFAULT_TIMEOUT
     nmap_timeout: float = DEFAULT_NMAP_TIMEOUT
     workers: int = DEFAULT_WORKERS
@@ -156,7 +157,14 @@ def apply_config(request: ScanRequest, config_path: Path) -> None:
         raise ConfigError(f"{config_path}: top level must be a table")
     base_dir = config_path.resolve().parent
 
-    unknown = set(data) - {"deep", "output", "timeout", "workers", "services"}
+    unknown = set(data) - {
+        "deep",
+        "output",
+        "timeout",
+        "workers",
+        "usernames",
+        "services",
+    }
     if unknown:
         raise ConfigError("unknown config key(s): " + ", ".join(sorted(unknown)))
     if "deep" in data:
@@ -167,6 +175,8 @@ def apply_config(request: ScanRequest, config_path: Path) -> None:
         request.timeout = _number(data["timeout"], "timeout")
     if "workers" in data:
         request.workers = _int(data["workers"], "workers")
+    if "usernames" in data:
+        request.usernames = _path(data["usernames"], base_dir, "usernames")
 
     services = data.get("services", {})
     if not isinstance(services, dict):
@@ -296,6 +306,8 @@ def dump_config(request: ScanRequest) -> str:
     ]
     if request.output is not None:
         lines.append(f"output = {_toml_value(request.output)}")
+    if request.usernames is not None:
+        lines.append(f"usernames = {_toml_value(request.usernames)}")
 
     def section(name: str, values: dict[str, object]) -> None:
         lines.append("")

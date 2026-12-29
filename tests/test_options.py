@@ -27,6 +27,7 @@ deep = true
 output = "out"
 timeout = 3.5
 workers = 7
+usernames = "shared-users.txt"
 
 [services.ftp]
 auth = "wordlist"
@@ -73,6 +74,7 @@ host_header = "vhost.lab.test"
     assert request.output == cfgdir / "out"
     assert request.timeout == 3.5
     assert request.workers == 7
+    assert request.usernames == cfgdir / "shared-users.txt"
     assert request.ftp == FtpOptions(
         auth="wordlist",
         users=cfgdir / "users.txt",
@@ -133,6 +135,7 @@ def test_dump_config_round_trip(workdir: Path):
         output=workdir / "out",
         timeout=2.5,
         workers=2,
+        usernames=workdir / "shared-users.txt",
         ftp=FtpOptions(
             auth="wordlist",
             users=workdir / "users.txt",

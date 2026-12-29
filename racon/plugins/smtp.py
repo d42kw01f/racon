@@ -235,6 +235,7 @@ class SmtpPlugin(ServicePlugin):
         deep: bool = False,
         domain: str | None = None,
         users: str | None = None,
+        extra_users_file: str | None = None,
         tool_timeout: float = 300.0,
         runner: Callable[..., subprocess.CompletedProcess] | None = None,
     ) -> None:
@@ -242,6 +243,9 @@ class SmtpPlugin(ServicePlugin):
         cleaned = (domain or "").strip().rstrip(".").lower()
         self._domain = cleaned or None
         self._users = str(users) if users else None
+        self._extra_users_file = (
+            str(extra_users_file) if extra_users_file else None
+        )
         self._tool_timeout = tool_timeout
         self._runner = runner
 
@@ -410,6 +414,8 @@ class SmtpPlugin(ServicePlugin):
         service: Service,
         ctx: CheckContext,
         script: ScriptResult,
+        *,
+        extra_source: str | None = None,
     ) -> list[Finding]:
         script_id = (script.id or "").strip().lower()
         output = script.output or ""
@@ -451,7 +457,16 @@ class SmtpPlugin(ServicePlugin):
             return []
         if not output.strip():
             return []
-        artifact = self._save_nse(ctx, script.id, output)
+        source_slug = (
+            re.sub(r"[^a-z0-9]+", "-", extra_source.lower()).strip("-")
+            if extra_source
+            else None
+        )
+        artifact = self._save_nse(
+            ctx,
+            f"{script.id}-{source_slug}" if source_slug else script.id,
+            output,
+        )
 
         if script_id == "smtp-commands":
             return [
@@ -481,14 +496,22 @@ class SmtpPlugin(ServicePlugin):
                 return []
             unique_users = {user for _method, user in entries}
             detail = "; ".join(f"{method}: {user}" for method, user in entries)
+            finding_id = "smtp-users-enumerated"
+            title = f"SMTP users enumerated ({len(unique_users)})"
+            if source_slug:
+                finding_id += f":{source_slug}"
+                title = (
+                    f"SMTP users enumerated from {extra_source} "
+                    f"({len(unique_users)})"
+                )
             return [
                 Finding(
-                    id="smtp-users-enumerated",
+                    id=finding_id,
                     host=host.address,
                     port=service.port,
                     protocol=service.protocol,
                     service=service.name or "smtp",
-                    title=f"SMTP users enumerated ({len(unique_users)})",
+                    title=title,
                     category=Category.INFO,
                     severity=Severity.INFO,
                     confidence=Confidence.CONFIRMED,
@@ -624,6 +647,31 @@ class SmtpPlugin(ServicePlugin):
             ctx.warn("deep SMTP NSE: nmap returned no XML output")
             return []
         ctx.save_artifact("smtp-nse.xml", stdout)
+        findings = self._parse_deep_xml(host, service, ctx, stdout)
+        if (
+            self._extra_users_file is not None
+            and self._extra_users_file != self._users
+        ):
+            findings.extend(
+                self._deep_shared_users(
+                    host,
+                    service,
+                    ctx,
+                    executable,
+                    self._extra_users_file,
+                )
+            )
+        return findings
+
+    def _parse_deep_xml(
+        self,
+        host: Host,
+        service: Service,
+        ctx: CheckContext,
+        stdout: str,
+        *,
+        extra_source: str | None = None,
+    ) -> list[Finding]:
         try:
             parsed_scan = parse_nmap_xml_bytes(stdout.encode("utf-8"))
         except NmapParseError as exc:
@@ -646,8 +694,64 @@ class SmtpPlugin(ServicePlugin):
                 if key in seen:
                     continue
                 seen.add(key)
-                findings.extend(self._nse_findings(host, service, ctx, script))
+                findings.extend(
+                    self._nse_findings(
+                        host,
+                        service,
+                        ctx,
+                        script,
+                        extra_source=extra_source,
+                    )
+                )
         return findings
+
+    def _deep_shared_users(
+        self,
+        host: Host,
+        service: Service,
+        ctx: CheckContext,
+        executable: str,
+        users_file: str,
+    ) -> list[Finding]:
+        command = [
+            executable,
+            "-Pn",
+            "-p",
+            str(service.port),
+            "--script",
+            "smtp-enum-users",
+        ]
+        script_args: list[str] = []
+        if self._domain:
+            script_args.append(f"smtp.domain={self._domain}")
+        script_args.append(f"userdb={users_file}")
+        command.extend(
+            ["--script-args", ",".join(script_args), "-oX", "-", host.address]
+        )
+        code, stdout, stderr, error = self._run_tool(command)
+        if error:
+            ctx.warn(f"deep SMTP shared username list: {error}")
+            return []
+        if code != 0:
+            detail = _one_line(stderr)[:200] or "no stderr"
+            ctx.warn(
+                f"deep SMTP shared username list: nmap exited with code "
+                f"{code}: {detail}"
+            )
+            return []
+        if not stdout.strip():
+            ctx.warn(
+                "deep SMTP shared username list: nmap returned no XML output"
+            )
+            return []
+        ctx.save_artifact("smtp-users-nse.xml", stdout)
+        return self._parse_deep_xml(
+            host,
+            service,
+            ctx,
+            stdout,
+            extra_source="shared username list",
+        )
 
     def _mail_dns_check(
         self, host: Host, service: Service, ctx: CheckContext

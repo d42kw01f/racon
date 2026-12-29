@@ -72,6 +72,7 @@ def test_collect_optional_inputs_deep_flow():
             "lab.test",
             "alice",
             "mail.lab.test",
+            "shared-users.txt",
             "public",
         ]
     )
@@ -95,12 +96,14 @@ def test_collect_optional_inputs_deep_flow():
         dns_domain="lab.test",
         ssh_user="alice",
         smtp_domain="mail.lab.test",
+        usernames="shared-users.txt",
         snmp_community="public",
     )
-    assert len(prompts) == 7
+    assert len(prompts) == 8
     assert [password for _question, password in prompts] == [
         False,
         True,
+        False,
         False,
         False,
         False,

@@ -128,7 +128,7 @@ In an interactive terminal, Racon shows the scan while it runs instead of a wall
 After parsing the XML, Racon knows which services are present and asks only relevant questions:
 
 - **Scan level** — if `--deep` was not passed, offers the deep checks available for the services found.
-- **Optional context** — DNS domain, SMTP domain and HTTP Host header; with deep checks also SMB username/password/domain, SSH username and SNMP community. Blank answers are skipped and passwords are hidden while typing.
+- **Optional context** — DNS domain, SMTP domain and HTTP Host header; with deep checks also SMB username/password/domain, SSH username, SNMP community and a shared username list. Blank answers are skipped and passwords are hidden while typing.
 - **Active options** — when deep checks are on and NFS is present, asks whether to browse NFS exports read-only and, if so, whether to download readable files. Both are off by default.
 - **Root privileges needed** — if a selected option needs root (NFS browsing/download, or deep SNMP/UDP checks), Racon explains why and offers `[r]` re-run with sudo, `[s]` skip those checks, or `[c]` cancel. It never runs sudo silently.
 
@@ -154,6 +154,7 @@ Run `racon --help` for the complete public option list.
 | `-o`, `--output PATH` | Output directory (default `results/<scan-name>/`). |
 | `--deep` | Enable the deep enumeration profile for supported services. |
 | `--config FILE` | Load a TOML profile for service settings and non-interactive runs. |
+| `--usernames FILE` | Shared username list (one per line) for SMTP enumeration, SSH auth-method checks and the FTP wordlist tier. |
 | `--plain` | Disable the live terminal dashboard and interactive prompts; classic output for scripts/CI. |
 | `--timeout SECONDS` | Per-check socket timeout (default 5). |
 | `--workers N` | Number of checks run in parallel (default 4). |
@@ -169,6 +170,7 @@ deep = true
 output = "results/lab"
 timeout = 5
 workers = 4
+# usernames = "users.txt"   # shared list, relative to this profile
 
 [services.ftp]
 auth = "defaults"          # none | anon | defaults | wordlist
@@ -212,14 +214,25 @@ download = true
 - `--plain`/non-TTY runs never prompt, so put all desired settings in the profile. For root-required NFS browse/download in an unattended run, start Racon under sudo (for example `sudo "$(command -v racon)" scan.xml --deep --config profile.toml`); interactive runs offer to re-run with sudo.
 - Legacy per-service flags from v0.16 are still accepted as hidden deprecated aliases for this release and print a deprecation notice. New usage should use prompts or a profile.
 
+### Shared username list
+
+`--usernames FILE` (or top-level `usernames = "users.txt"` in a profile, or the interactive Username list prompt) reads usernames one per line; blanks and `#` comments are ignored. Existing built-in checks are **kept**:
+
+- **SMTP (deep):** the normal `smtp-enum-users` run still uses Nmap's default user database (or `services.smtp.users` if set); a second run uses the shared list as `userdb`. Its result is reported separately as `smtp-users-enumerated:shared-username-list`.
+- **SSH (deep):** the normal deep NSE run still happens; for each shared username (up to 25; the configured `services.ssh.username` is skipped) Racon additionally runs `ssh-auth-methods` with `ssh.user=<username>`. Each result is a separate finding `ssh-auth-methods:<username>` with its own artifact.
+- **FTP:** when `services.ftp.auth = "wordlist"` and a password list is configured, the shared usernames are merged into `services.ftp.users`; the users file may be omitted if the shared list is non-empty. The default `anon`/`defaults` tiers are unchanged.
+- **Not applied to SMB, HTTP/HTTPS or SNMP** — those checks have no safe username-list enumeration in the current scope.
+
+The shared list is intentionally opt-in; SSH per-user checks send multiple `ssh-auth-methods` probes and may be logged by the target.
+
 ### Deep mode
 
 `--deep` turns on the active enumeration profile for the services Racon supports:
 
 - **FTP:** default FTP credential tier becomes `defaults` (anonymous + 12 curated pairs) unless `services.ftp.auth` is set explicitly. Directory enumeration and the version hint still run.
 - **SMB:** runs `smb2-security-mode,smb-security-mode,smb-protocols,smb-enum-shares,smb-enum-users,smb-enum-groups,smb-enum-domains,smb-os-discovery,smb-vuln-ms17-010` via Nmap; then `smbclient -L` null-session listing, `smbmap`, and `enum4linux-ng -A` (or `enum4linux -a`). Tool output is parsed into findings and saved as raw artifacts.
-- **SSH:** runs `ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1` via Nmap; `ssh-audit` for weak/legacy algorithms; `ssh-keyscan` for host keys (SHA256 fingerprints computed locally).
-- **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `services.smtp.domain` set, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `services.smtp.users` set, passes `userdb=…` to `smtp-enum-users`.
+- **SSH:** runs `ssh2-enum-algos,ssh-hostkey,ssh-auth-methods,sshv1` via Nmap; `ssh-audit` for weak/legacy algorithms; `ssh-keyscan` for host keys (SHA256 fingerprints computed locally). With a shared username list, additionally runs `ssh-auth-methods` per username.
+- **SMTP:** runs `smtp-commands,smtp-enum-users,smtp-ntlm-info,smtp-open-relay` via Nmap. With `services.smtp.domain` set, adds `smtp.domain=…` (also used by the native `EHLO`), and performs MX/SPF/DMARC lookups through the system resolver. With `services.smtp.users` set, passes `userdb=…` to `smtp-enum-users`. With a shared username list, also runs `smtp-enum-users` against that list in a second pass.
 - **HTTP / HTTPS:** runs `http-title,http-headers,http-methods,http-auth-finder,http-enum,http-git` via Nmap (with `-sV`), plus `ssl-cert,ssl-enum-ciphers` on HTTPS; see HTTP notes.
 - **SNMP:** runs `snmp-brute` over UDP (Nmap's bundled community list by default, or `services.snmp.communities`) to find valid community strings. If one is found — or if `services.snmp.community` is supplied — runs `snmp-info,snmp-sysdescr,snmp-interfaces,snmp-netstat,snmp-processes,snmp-win32-system,snmp-win32-users,snmp-win32-shares,snmp-win32-services,snmp-win32-software` with `creds.snmp=<community>,snmp.version=v2c`.
 - **NFS / rpcbind:** once per host (primary RPC service preferred), runs `rpcinfo,nfs-showmount,nfs-ls,nfs-statfs` via Nmap against ports 111, 2049 and any other matched RPC ports (including dynamic `mountd`/`nlockmgr` ports). When NFS browsing is enabled via Active options or `[services.nfs] mount = true` (root), mounts the discovered exports read-only and lists their files; see NFS notes.
@@ -243,7 +256,7 @@ With credentials, the Nmap SMB scripts, authenticated `smbclient -L`, `smbmap` a
 | `none` | No active login attempts (NSE `ftp-anon` reuse still applies) |
 | `anon` (default) | anonymous and guest candidates with blank/example passwords |
 | `defaults` | `anon` candidates plus 12 common username/password pairs |
-| `wordlist` | `anon` candidates plus every `services.ftp.users` × `services.ftp.passwords` pair (curated defaults are not added) |
+| `wordlist` | `anon` candidates plus every `services.ftp.users` × `services.ftp.passwords` pair; shared `usernames` also join the username side (curated defaults are not added) |
 
 Racon stops at the first successful FTP login, applies `services.ftp.max_attempts` per service, and logs every attempt to `ftp-auth.txt`. Rejected logins are recorded but are not warnings.
 
@@ -424,7 +437,7 @@ This starts fake services on loopback (including a pyftpdlib anonymous FTP serve
 Racon is a **non-destructive enumeration** tool, not an exploitation framework.
 
 - **Not implemented yet:** databases, MSRPC (Windows RPC on 135/593), RDP, WinRM and other services; AD-specific enumeration (LDAP, Kerberos, AD CS).
-- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only. NFS is mounted only read-only and only when explicitly selected; export options/no-root-squash are not verified. HTTP checks do not include authentication, brute force, custom fuzzing, or vulnerability/exploit scripts beyond the listed NSE discovery scripts.
+- **Within current plugins:** no SMBv1 active negotiation, no active MS17-010 probing; no DNS subdomain brute force or cache snooping; no SSH user enumeration (Metasploit `ssh_enumusers`) or brute force — the optional shared-list SSH check only calls Nmap `ssh-auth-methods` per username; no SMTP STARTTLS upgrade, SMTP auth brute force, spoofing, injection, phishing mail sending, or `swaks`/`sendemail`/`smtp-user-enum` wrappers. SMTP user enumeration and open-relay testing rely on Nmap NSE scripts. No SNMPv3 credential testing, write access checks or trap-port probing; SNMP enumeration uses Nmap NSE scripts only. NFS is mounted only read-only and only when explicitly selected; export options/no-root-squash are not verified. HTTP checks do not include authentication, brute force, custom fuzzing, or vulnerability/exploit scripts beyond the listed NSE discovery scripts.
 - **Never automated:** exploitation, post-exploitation, write tests, or password brute force beyond the bounded FTP tiers/opt-in wordlist. NFS file downloads happen only when explicitly selected and within the documented limits.
 - The generic banner grab runs on open TCP ports only. UDP services are inventory-only except DNS.
 - Deep-tool output formats can vary by version; tests use mocked tool subprocesses and loopback fixture servers. Real Kali/tool smoke testing is recommended before relying on a new environment.

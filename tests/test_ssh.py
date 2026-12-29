@@ -383,3 +383,62 @@ def test_ssh_deep_missing_tools_warn(monkeypatch, workdir: Path):
     for tool in ("nmap", "ssh-audit", "ssh-keyscan"):
         assert tool in joined
     assert len(ctx.warnings) == 3
+
+
+def test_ssh_shared_users_run_auth_methods_per_user(workdir: Path):
+    port = 2222
+    host = make_host(port)
+    service = host.services[0]
+    ctx = make_ctx(host, workdir)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(list(command))
+        script_args = command[command.index("--script-args") + 1]
+        username = script_args.split("=", 1)[1]
+        xml = f"""<?xml version="1.0"?>
+<nmaprun scanner="nmap" args="nmap -Pn -p {port} --script ssh-auth-methods" version="7.95">
+<host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="{port}"><state state="open"/><service name="ssh"/>
+<script id="ssh-auth-methods" output="{xml_output('Supported authentication methods:\npublickey\npassword')}"/>
+</port></ports></host>
+</nmaprun>"""
+        return subprocess.CompletedProcess(
+            command, 0, stdout=xml.encode(), stderr=b""
+        )
+
+    plugin = SshPlugin(
+        deep=True,
+        user="alice",
+        extra_users=["alice", "bob", "carol"],
+        runner=fake_run,
+        tool_timeout=5,
+    )
+    findings = plugin._deep_extra_user_auth(
+        host, service, ctx, "/usr/bin/nmap"
+    )
+    found = by_id(findings)
+    assert set(found) == {"ssh-auth-methods:bob", "ssh-auth-methods:carol"}
+    assert found["ssh-auth-methods:bob"].title == (
+        "SSH authentication methods for bob: publickey, password"
+    )
+    assert "User: bob" in found["ssh-auth-methods:bob"].evidence[0].excerpt
+    assert len(calls) == 2
+    assert calls[0] == [
+        "/usr/bin/nmap",
+        "-Pn",
+        "-p",
+        "2222",
+        "--script",
+        "ssh-auth-methods",
+        "--script-args",
+        "ssh.user=bob",
+        "-oX",
+        "-",
+        "127.0.0.1",
+    ]
+    assert calls[1][calls[1].index("--script-args") + 1] == "ssh.user=carol"
+    raw = workdir / "raw" / "127.0.0.1" / "tcp2222"
+    assert (raw / "ssh-auth-methods-user-01.xml").is_file()
+    assert (raw / "ssh-auth-methods-bob-nse.txt").is_file()
+    assert ctx.warnings == []

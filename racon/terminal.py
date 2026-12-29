@@ -46,6 +46,7 @@ class OptionalInputs:
     ssh_user: str | None = None
     smtp_domain: str | None = None
     http_host_header: str | None = None
+    usernames: str | None = None
     snmp_community: str | None = None
     snmp_communities: str | None = None
 
@@ -78,6 +79,12 @@ def collect_optional_inputs(
         labels.append("SMTP domain")
     if "http" in features and not answers.http_host_header:
         labels.append("HTTP Host header")
+    if (
+        deep
+        and not answers.usernames
+        and features & {"smtp", "ssh", "ftp"}
+    ):
+        labels.append("Username list")
     if (
         "snmp" in features
         and deep
@@ -142,6 +149,16 @@ def collect_optional_inputs(
         ).strip()
         if host_header:
             answers.http_host_header = host_header
+    if (
+        deep
+        and not answers.usernames
+        and features & {"smtp", "ssh", "ftp"}
+    ):
+        usernames_path = ask_fn(
+            "Username list file for shared checks (blank = skip)"
+        ).strip()
+        if usernames_path:
+            answers.usernames = usernames_path
     if (
         "snmp" in features
         and deep

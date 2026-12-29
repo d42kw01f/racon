@@ -28,6 +28,7 @@ def test_help_flag():
         "--deep",
         "--plain",
         "--config",
+        "--usernames",
         "--output",
         "--version",
         "ftp-probe",
@@ -209,6 +210,8 @@ def test_plain_disables_interactive_dashboard(workdir: Path, monkeypatch):
 def test_interactive_answers_are_wired_into_plugins(workdir: Path, monkeypatch):
     from racon.terminal import OptionalInputs
 
+    shared_users = workdir / "shared-users.txt"
+    shared_users.write_text("alice\nbob\n", encoding="utf-8")
     captured = {}
     monkeypatch.setattr("racon.cli._interactive_terminal", lambda: True)
     monkeypatch.setattr(
@@ -220,6 +223,7 @@ def test_interactive_answers_are_wired_into_plugins(workdir: Path, monkeypatch):
             dns_domain="Lab.Test.",
             ssh_user="alice",
             smtp_domain="Mail.Lab.Test.",
+            usernames=str(shared_users),
             snmp_community="public",
         ),
     )
@@ -246,6 +250,10 @@ def test_interactive_answers_are_wired_into_plugins(workdir: Path, monkeypatch):
     assert captured["ssh_user"] == "alice"
     assert captured["smtp_domain"] == "mail.lab.test"
     assert captured["snmp_community"] == "public"
+    assert captured["usernames"] == ("alice", "bob")
+    assert (
+        Path(captured["usernames_file"]).resolve() == shared_users.resolve()
+    )
 
 
 def test_invalid_auth_tier_is_rejected(workdir: Path):
@@ -277,6 +285,51 @@ def test_wordlist_auth_requires_both_files(workdir: Path):
     )
     assert result.exit_code == 2
     assert "requires both --users and --passwords" in result.output
+
+
+def test_shared_usernames_merge_into_ftp_wordlist(workdir: Path):
+    from racon.auth import AuthTier
+    from racon.cli import _build_auth_config
+
+    passwords = workdir / "passwords.txt"
+    passwords.write_text("one\n", encoding="utf-8")
+    shared = _build_auth_config(
+        "wordlist",
+        None,
+        passwords,
+        10,
+        0.0,
+        shared_users=("alice", "bob"),
+    )
+    assert shared.tier is AuthTier.WORDLIST
+    assert shared.users == ("alice", "bob")
+
+    users = workdir / "users.txt"
+    users.write_text("bob\ncarol\n", encoding="utf-8")
+    merged = _build_auth_config(
+        "wordlist",
+        users,
+        passwords,
+        10,
+        0.0,
+        shared_users=("alice", "bob"),
+    )
+    assert merged.users == ("bob", "carol", "alice")
+
+
+def test_missing_shared_username_file_is_rejected(workdir: Path):
+    result = runner.invoke(
+        app,
+        [
+            str(FIXTURES / "empty_scan.xml"),
+            "--output",
+            str(workdir / "out"),
+            "--usernames",
+            str(workdir / "missing-users.txt"),
+        ],
+    )
+    assert result.exit_code == 2
+    assert "cannot read username list" in result.output
 
 
 def test_wordlist_auth_loads_files(workdir: Path):
@@ -834,6 +887,7 @@ def test_config_profile_wires_plugins_and_cli_overrides(
     profile.write_text(
         """\
 deep = true
+usernames = "shared-users.txt"
 
 [services.ftp]
 dir_enum = false
@@ -863,6 +917,9 @@ download = true
 host_header = "vhost.lab.test"
 """,
         encoding="utf-8",
+    )
+    (workdir / "shared-users.txt").write_text(
+        "alice\nbob\n", encoding="utf-8"
     )
     monkeypatch.setenv("RACON_TEST_SMB_PASSWORD", "wonderland")
     captured = {}
@@ -894,6 +951,11 @@ host_header = "vhost.lab.test"
     assert captured["rpc_deep"] is True
     assert captured["http_deep"] is True
     assert captured["http_host_header"] == "vhost.lab.test"
+    assert captured["usernames"] == ("alice", "bob")
+    assert (
+        Path(captured["usernames_file"]).resolve()
+        == (workdir / "shared-users.txt").resolve()
+    )
     assert captured["smb_username"] == "bob"
     assert captured["smb_password"] == "wonderland"
     assert captured["smb_domain"] == "LAB"

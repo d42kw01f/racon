@@ -385,3 +385,79 @@ def test_smtp_deep_missing_nmap_warns(monkeypatch, workdir: Path):
     assert "smtp-banner" in by_id(findings)
     assert len(ctx.warnings) == 1
     assert "nmap" in ctx.warnings[0]
+
+
+def test_smtp_deep_shared_username_list_adds_run_and_keeps_default(
+    monkeypatch, workdir: Path
+):
+    with smtp_server() as port:
+        def xml_for(entries: str) -> bytes:
+            return f"""<?xml version="1.0"?>
+<nmaprun scanner="nmap" args="nmap -Pn -p {port} --script smtp-enum-users -oX - 127.0.0.1" version="7.95">
+<host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="{port}"><state state="open"/><service name="smtp"/>
+<script id="smtp-enum-users" output="{xml_output(entries)}"/>
+</port></ports></host>
+</nmaprun>""".encode()
+
+        default_xml = xml_for("RCPT, admin\n")
+        shared_xml = xml_for("RCPT, alice\nRCPT, bob\n")
+        shared_users = workdir / "shared-users.txt"
+        shared_users.write_text("alice\nbob\n", encoding="utf-8")
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            if "userdb=" in " ".join(command):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=shared_xml, stderr=b""
+                )
+            return subprocess.CompletedProcess(
+                command, 0, stdout=default_xml, stderr=b""
+            )
+
+        monkeypatch.setattr(
+            "racon.plugins.smtp.shutil.which",
+            lambda name: "/usr/bin/nmap" if name == "nmap" else None,
+        )
+        host = make_host(port)
+        ctx = make_ctx(host, workdir, timeout=2.0)
+        findings = SmtpPlugin(
+            deep=True,
+            extra_users_file=str(shared_users),
+            runner=fake_run,
+            tool_timeout=5,
+        ).run(host, host.services[0], ctx)
+
+    found = by_id(findings)
+    assert found["smtp-users-enumerated"].title == (
+        "SMTP users enumerated (1)"
+    )
+    custom = found["smtp-users-enumerated:shared-username-list"]
+    assert custom.title == (
+        "SMTP users enumerated from shared username list (2)"
+    )
+    assert "alice" in custom.evidence[0].excerpt
+    assert len(calls) == 2
+    assert calls[1] == [
+        "/usr/bin/nmap",
+        "-Pn",
+        "-p",
+        str(port),
+        "--script",
+        "smtp-enum-users",
+        "--script-args",
+        f"userdb={shared_users}",
+        "-oX",
+        "-",
+        "127.0.0.1",
+    ]
+    raw = workdir / "raw" / "127.0.0.1" / f"tcp{port}"
+    assert (raw / "smtp-users-nse.xml").is_file()
+    assert "admin" in (
+        raw / "smtp-enum-users-nse.txt"
+    ).read_text(encoding="utf-8")
+    assert "alice" in (
+        raw / "smtp-enum-users-shared-username-list-nse.txt"
+    ).read_text(encoding="utf-8")
+    assert ctx.warnings == []

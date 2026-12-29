@@ -88,6 +88,7 @@ def _build_auth_config(
     passwords_file: Path | None,
     max_attempts: int,
     attempt_delay: float,
+    shared_users: tuple[str, ...] = (),
 ) -> AuthConfig:
     try:
         tier = AuthTier(tier_value.strip().lower())
@@ -104,15 +105,19 @@ def _build_auth_config(
     users: tuple[str, ...] = ()
     passwords: tuple[str, ...] = ()
     if tier is AuthTier.WORDLIST:
-        if users_file is None or passwords_file is None:
+        if passwords_file is None or (users_file is None and not shared_users):
             raise ValueError(
                 "--auth wordlist requires both --users and --passwords files"
             )
         try:
-            users = load_wordlist(users_file)
+            users = (
+                load_wordlist(users_file) if users_file is not None else ()
+            )
             passwords = load_wordlist(passwords_file)
         except OSError as exc:
             raise ValueError(f"cannot read wordlist: {exc}") from exc
+        if shared_users:
+            users = tuple(dict.fromkeys((*users, *shared_users)))
     elif users_file is not None or passwords_file is not None:
         raise ValueError("--users and --passwords are only used with --auth wordlist")
 
@@ -336,6 +341,22 @@ def _validate_request(request: ScanRequest) -> AuthConfig:
         )
         raise typer.Exit(code=2)
 
+    shared_users: tuple[str, ...] = ()
+    if request.usernames is not None:
+        if not request.usernames.is_file():
+            typer.echo(
+                f"Error: cannot read username list: {request.usernames}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        try:
+            shared_users = load_wordlist(request.usernames)
+        except (OSError, ValueError) as exc:
+            typer.echo(
+                f"Error: cannot load username list: {exc}", err=True
+            )
+            raise typer.Exit(code=2)
+
     auth_value = request.ftp.auth
     if auth_value is None:
         ftp_deep = request.deep and "deep.ftp" not in request.disabled_capabilities
@@ -347,6 +368,7 @@ def _validate_request(request: ScanRequest) -> AuthConfig:
             request.ftp.passwords,
             request.ftp.max_attempts,
             request.ftp.attempt_delay,
+            shared_users=shared_users,
         )
     except ValueError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -362,6 +384,7 @@ def _apply_optional_answers(
     request.dns.domain = answers.dns_domain
     request.ssh.username = answers.ssh_user
     request.smtp.domain = answers.smtp_domain
+    request.usernames = Path(answers.usernames) if answers.usernames else None
     request.http.host_header = answers.http_host_header
     request.snmp.community = answers.snmp_community
     request.snmp.communities = (
@@ -490,6 +513,11 @@ def _run_request(request: ScanRequest, *, plain: bool) -> None:
                 ssh_user=request.ssh.username,
                 smtp_domain=request.smtp.domain,
                 http_host_header=request.http.host_header,
+                usernames=(
+                    str(request.usernames)
+                    if request.usernames is not None
+                    else None
+                ),
                 snmp_community=request.snmp.community,
                 snmp_communities=(
                     str(request.snmp.communities)
@@ -538,6 +566,16 @@ def _run_request(request: ScanRequest, *, plain: bool) -> None:
     def cap_enabled(key: str) -> bool:
         return capability_enabled(request, capability_by_key(key))
 
+    shared_usernames: tuple[str, ...] | None = None
+    if request.usernames is not None:
+        try:
+            shared_usernames = load_wordlist(request.usernames)
+        except (OSError, ValueError) as exc:
+            typer.echo(
+                f"Error: cannot load username list: {exc}", err=True
+            )
+            raise typer.Exit(code=2)
+
     plugin_list = default_plugins(
         ftp_dir_wordlist=dir_wordlist,
         ftp_dir_enum=request.ftp.dir_enum,
@@ -548,6 +586,10 @@ def _run_request(request: ScanRequest, *, plain: bool) -> None:
         http_host_header=request.http.host_header,
         ssh_deep=cap_enabled("deep.ssh"),
         ssh_user=request.ssh.username,
+        usernames=shared_usernames,
+        usernames_file=(
+            str(request.usernames) if request.usernames is not None else None
+        ),
         smtp_deep=cap_enabled("deep.smtp"),
         smtp_domain=request.smtp.domain,
         smtp_users=(
@@ -690,6 +732,16 @@ def scan(
             exists=True,
             dir_okay=False,
             readable=True,
+        ),
+    ] = None,
+    usernames_file: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--usernames",
+            help=(
+                "Username list (one per line) for shared username checks: SMTP "
+                "enumeration, SSH auth-method checks, and FTP wordlist tier."
+            ),
         ),
     ] = None,
     smb_user: Annotated[
@@ -895,6 +947,8 @@ def scan(
         request.nmap_ftp = nmap_ftp
     if _from_cli(ctx, "output"):
         request.output = output
+    if _from_cli(ctx, "usernames_file"):
+        request.usernames = usernames_file
     if _from_cli(ctx, "timeout"):
         request.timeout = timeout
     if _from_cli(ctx, "workers"):
@@ -1041,12 +1095,21 @@ def ftp_probe(
             readable=True,
         ),
     ] = None,
+    usernames_file: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--usernames",
+            help="Username list (one per line) shared by supported checks.",
+        ),
+    ] = None,
 ) -> None:
     """Run the optional live FTP probe and analyze the resulting XML."""
     request = _new_request(ctx, config)
     request.nmap_ftp = target
     if _from_cli(ctx, "output"):
         request.output = output
+    if _from_cli(ctx, "usernames_file"):
+        request.usernames = usernames_file
     if _from_cli(ctx, "timeout"):
         request.timeout = timeout
     if _from_cli(ctx, "probe_timeout"):
